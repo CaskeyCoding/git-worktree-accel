@@ -1,0 +1,6 @@
+"""Windows NTFS Git worktree acceleration, hygiene, and benchmark toolkit."""
+
+from __future__ import annotations
+
+__all__ = ["__version__"]
+__version__ = "0.1.0"

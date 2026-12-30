@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-worktree-accel"
+version = "0.1.0"
+description = "Zero-dependency Windows NTFS Git worktree accelerator, parallel-agent hygiene doctor, and benchmark harness."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Eric Caskey" }]
+keywords = [
+    "git",
+    "worktree",
+    "windows",
+    "ntfs",
+    "performance",
+    "benchmark",
+    "coding-agents",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+git-worktree-accel = "git_worktree_accel.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/CaskeyCoding/git-worktree-accel"
+Repository = "https://github.com/CaskeyCoding/git-worktree-accel"
+Issues = "https://github.com/CaskeyCoding/git-worktree-accel/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

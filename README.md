@@ -1,5 +1,8 @@
 # git-worktree-accel
 
+[![CI](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml/badge.svg)](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Zero-dependency Windows NTFS Git worktree accelerator, parallel-agent worktree hygiene doctor, and reproducible benchmark harness.
 
 Built for Windows developers running parallel coding agents (Claude Code, Codex CLI, Cursor, Orca, or raw `git worktree`) where default Git settings and NTFS metadata walks turn `git status` and `git worktree add` into a bottleneck.

@@ -16,6 +16,7 @@ READ_ONLY_SUBCOMMANDS = frozenset({
     "cherry",
     "config",
     "log",
+    "ls-files",
     "merge-base",
     "merge-tree",
     "remote",

@@ -20,6 +20,7 @@ DEFAULT_STALE_DAYS = 14.0
 DEFAULT_WORKERS = 8
 IGNORED_SCAN_MAX_DEPTH = 3
 IGNORED_SCAN_MAX_DIRS = 20000
+LOST_FILES_SHOWN = 10
 
 MERGE_REASONS = (
     "ancestor",
@@ -121,8 +122,10 @@ class PruneAction:
     target: str
     reason: str
     executed: bool = False
-    status: str = "planned"  # "planned" | "done" | "skipped" | "error"
+    status: str = "planned"  # "planned" | "done" | "skipped" | "refused" | "error"
     detail: str = ""
+    lost_file_count: int = 0
+    lost_files: list[str] = field(default_factory=list)  # first LOST_FILES_SHOWN paths
 
 
 @dataclass
@@ -470,7 +473,8 @@ def get_dirty_count(
     try:
         res = run_git(
             worktree_path,
-            ["status", "--porcelain"],
+            # Explicit, so status.showUntrackedFiles=no cannot hide unsaved work.
+            ["status", "--porcelain", "--untracked-files=normal"],
             git_exe=git_exe,
             no_optional_locks=True,
             read_only=True,
@@ -481,6 +485,30 @@ def get_dirty_count(
     if res.returncode != 0:
         return None
     return sum(1 for line in res.stdout.splitlines() if line)
+
+
+def list_untracked_files(
+    worktree_path: str,
+    *,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> list[str] | None:
+    """List every untracked or gitignored file, or None if Git cannot list them."""
+    try:
+        res = run_git(
+            worktree_path,
+            # Without an exclude option, --others includes gitignored files.
+            ["ls-files", "--others", "-z"],
+            git_exe=git_exe,
+            no_optional_locks=True,
+            read_only=True,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return sorted(path for path in res.stdout.split("\0") if path)
 
 
 def find_ignored_hazards(
@@ -971,6 +999,7 @@ def prune_orphans(
     *,
     apply: bool = False,
     remove_merged: bool = False,
+    include_ignored: bool = False,
     allow_local_base: bool = False,
     active_paths: dict[str, str] | None = None,
     active_check_unavailable: bool = False,
@@ -984,6 +1013,8 @@ def prune_orphans(
     - When ``apply=True``, runs ``git worktree prune`` for missing/prunable entries.
     - Only when both ``apply=True`` and ``remove_merged=True`` are set does it
       remove verified clean merged worktrees via ``git worktree remove`` (never ``--force``).
+    - A merged worktree holding untracked or gitignored files is refused unless
+      ``include_ignored=True``. Dry runs report the same refusal and file list.
     """
     dry_run = not apply
     report = inspect_repo(
@@ -1051,7 +1082,17 @@ def prune_orphans(
                 target=wt.path,
                 reason=wt.reason,
             )
-            if not dry_run:
+            lost = list_untracked_files(wt.path, git_exe=git_exe, env=env)
+            if lost is None:
+                action.status = "refused"
+                action.detail = "could not list untracked and ignored files"
+            else:
+                action.lost_file_count = len(lost)
+                action.lost_files = lost[:LOST_FILES_SHOWN]
+                if lost and not include_ignored:
+                    action.status = "refused"
+                    action.detail = "pass --include-ignored to delete these files with the worktree"
+            if not dry_run and action.status != "refused":
                 # Re-verify cleanliness right before non-forced removal.
                 dirty_now = get_dirty_count(wt.path, git_exe=git_exe, env=env)
                 if dirty_now != 0:
@@ -1113,6 +1154,11 @@ def format_doctor_text(reports: Sequence[RepoHygieneReport], *, verbose: bool = 
     return "\n".join(lines).rstrip()
 
 
+def _display_path(path: str) -> str:
+    """Escape names that could break the terminal layout or a legacy console encoding."""
+    return path if path.isascii() and path.isprintable() else ascii(path)[1:-1]
+
+
 def format_prune_text(reports: Sequence[RepoPruneReport]) -> str:
     lines: list[str] = []
     for rep in reports:
@@ -1124,6 +1170,13 @@ def format_prune_text(reports: Sequence[RepoPruneReport]) -> str:
             for act in rep.actions:
                 detail = f" ({act.detail})" if act.detail else ""
                 lines.append(f"  [{act.status}] {act.kind}: {act.target} -- {act.reason}{detail}")
+                if act.lost_file_count:
+                    verb = "were deleted" if act.status == "done" else "would be lost"
+                    lines.append(f"    {act.lost_file_count} untracked or ignored file(s) {verb}:")
+                    lines.extend(f"      {_display_path(path)}" for path in act.lost_files)
+                    hidden = act.lost_file_count - len(act.lost_files)
+                    if hidden:
+                        lines.append(f"      ... and {hidden} more")
         if rep.protected_locked:
             lines.append(f"  Locked (untouched): {len(rep.protected_locked)}")
         if rep.skipped_active_or_dirty:

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.2 (unreleased)
+
+### Fixed
+
+- `prune-orphans --apply --remove-merged` no longer deletes a merged worktree
+  that holds gitignored files, such as `.env`. It refuses that worktree, prints
+  the number of files and the first 10 paths, continues with the others, and
+  exits with status 1. A dry run prints the same list and exits with status 0.
+- Untracked files now count as changes even when `status.showUntrackedFiles` is
+  set to `no`. Before, a merged worktree with untracked files could be deleted
+  under that setting.
+
+### Added
+
+- `--include-ignored` allows `--remove-merged` to delete worktrees along with
+  their gitignored files. Worktrees with modified or untracked files are still
+  kept.
+- JSON output for `prune-orphans` has an `include_ignored` field, and each action
+  has `lost_file_count` and `lost_files`. An action's status can be `refused`.
+
 ## 0.1.1 (unreleased)
 
 Documentation and metadata only. Command behavior is unchanged.

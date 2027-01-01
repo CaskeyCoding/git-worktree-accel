@@ -173,6 +173,7 @@ def _cmd_prune_orphans(args: argparse.Namespace) -> int:
             repo,
             apply=do_apply,
             remove_merged=args.remove_merged,
+            include_ignored=args.include_ignored,
             allow_local_base=args.allow_local_base,
             active_paths=active_paths,
             active_check_unavailable=active_unavailable,
@@ -185,13 +186,15 @@ def _cmd_prune_orphans(args: argparse.Namespace) -> int:
             "schema": "git-worktree-accel.prune.v1",
             "dry_run": not do_apply,
             "remove_merged": bool(args.remove_merged),
+            "include_ignored": bool(args.include_ignored),
             "active_session_check": active_note,
             "repos": [asdict(r) for r in reports],
         })
     else:
         print(format_prune_text(reports))
 
-    return 1 if any(r.errors for r in reports) else 0
+    refused = do_apply and any(a.status == "refused" for r in reports for a in r.actions)
+    return 1 if refused or any(r.errors for r in reports) else 0
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
@@ -333,6 +336,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--remove-merged",
         action="store_true",
         help="Also remove clean, unlocked, verified-merged linked worktrees (requires --apply to execute).",
+    )
+    p_prune.add_argument(
+        "--include-ignored",
+        action="store_true",
+        help="With --remove-merged, also remove worktrees that hold gitignored files such as .env, deleting those files.",
     )
     p_prune.add_argument(
         "--allow-local-base",

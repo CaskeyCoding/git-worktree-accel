@@ -66,11 +66,36 @@ Repository: C:\demo\shop [APPLIED]
   Active/dirty/unmerged (untouched): 3
 ```
 
-> **Check for ignored files first.** `--apply --remove-merged` deletes the whole worktree folder, including gitignored files such as `.env` and build output. Git does not count those files as changes, so the worktree is still reported as clean. The branch itself is kept.
+### Ignored files such as `.env`
+
+Removing a worktree deletes its whole folder. If a merged worktree holds gitignored files, `--remove-merged` refuses it, lists what would be lost (the count and the first 10 paths) and continues with the others:
+
+```console
+$ git-worktree-accel prune-orphans . --apply --remove-merged
+Repository: C:\demo\shop [APPLIED]
+  [done] remove_worktree: C:/demo/add-search -- ancestor-of-origin/main,clean
+  [refused] remove_worktree: C:/demo/fix-login -- ancestor-of-origin/main,clean (pass --include-ignored to delete these files with the worktree)
+    13 untracked or ignored file(s) would be lost:
+      .env
+      dist/chunk-1.js
+      dist/chunk-10.js
+      dist/chunk-11.js
+      dist/chunk-12.js
+      dist/chunk-2.js
+      dist/chunk-3.js
+      dist/chunk-4.js
+      dist/chunk-5.js
+      dist/chunk-6.js
+      ... and 3 more
+```
+
+The exit status is 1 if any worktree was refused. Without `--apply`, you get the same list and exit status 0. To delete those worktrees and their ignored files, add `--include-ignored`. `doctor` still lists them as removable, because it reports merge status and does not list ignored files.
+
+The branch is always kept.
 
 What is never removed:
 
-- locked worktrees, and worktrees with modified or untracked files;
+- locked worktrees, and worktrees with modified or untracked files, even with `--include-ignored`;
 - branches and detached commits that are not merged into the default branch on `origin`;
 - worktrees with a gitignored junction or symlink (such as a shared `node_modules`) or a nested Git repository. The scan for these goes a few directory levels deep;
 - any worktree, if the repository has no `origin` default branch. Pass `--allow-local-base` to compare with local `main` or `master` instead.

@@ -226,8 +226,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="git-worktree-accel",
         description=(
-            "Zero-dependency Windows NTFS Git worktree accelerator, "
-            "parallel-agent hygiene doctor, and benchmark harness."
+            "Find and safely clean up Git worktrees left behind by parallel "
+            "coding agents, and tune git status on Windows."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")

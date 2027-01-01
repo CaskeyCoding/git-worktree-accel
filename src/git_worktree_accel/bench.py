@@ -9,11 +9,12 @@ import platform
 import shutil
 import stat
 import statistics
+import subprocess
 import tempfile
 import time
 import uuid
 
-from .git_ops import git_env, resolve_git_common_dir, run_git
+from .git_ops import git_env, norm_path, resolve_git_common_dir, run_git
 from .tuning import apply_repo
 
 
@@ -248,8 +249,7 @@ def _measure_phase(
             cycle_samples.append(add_ms + rem_ms)
         finally:
             if wt_path.exists():
-                run_git(repo, ["worktree", "remove", "--force", str(wt_path)], git_exe=git_exe, env=env)
-                _force_rmtree(wt_path)
+                _discard_bench_worktree(str(repo), wt_path, git_exe=git_exe, env=env)
 
     return PhaseBenchmark(
         label=label,
@@ -285,6 +285,39 @@ def _force_rmtree(path: Path, retries: int = 4) -> None:
         if not path.exists():
             return
         time.sleep(0.15 * (attempt + 1))
+
+
+def _is_registered(repo: str, wt_path: Path, *, git_exe: str | None, env: dict[str, str] | None) -> bool:
+    """Return True if Git lists wt_path as a worktree, or cannot say."""
+    try:
+        res = run_git(repo, ["worktree", "list", "--porcelain"], git_exe=git_exe, read_only=True, env=env)
+    except subprocess.TimeoutExpired:
+        return True
+    if res.returncode != 0:
+        return True
+    key = norm_path(wt_path)
+    return any(
+        norm_path(line[len("worktree "):]) == key
+        for line in res.stdout.splitlines()
+        if line.startswith("worktree ")
+    )
+
+
+def _discard_bench_worktree(
+    repo: str, wt_path: Path, *, git_exe: str | None, env: dict[str, str] | None
+) -> bool:
+    """Delete a worktree this benchmark created, including its Git entry."""
+    # Git refuses a half-deleted folder, but accepts the same entry once the
+    # folder is gone, so try before and after deleting it.
+    for _ in range(2):
+        if not wt_path.exists() and not _is_registered(repo, wt_path, git_exe=git_exe, env=env):
+            return True
+        try:
+            run_git(repo, ["worktree", "remove", "--force", str(wt_path)], git_exe=git_exe, env=env)
+        except subprocess.TimeoutExpired:
+            pass
+        _force_rmtree(wt_path)
+    return not wt_path.exists() and not _is_registered(repo, wt_path, git_exe=git_exe, env=env)
 
 
 def run_synthetic_benchmark(
@@ -383,7 +416,7 @@ def run_synthetic_benchmark(
     )
 
 
-def run_repo_benchmark(
+def _run_repo_benchmark(
     repo_path: str | os.PathLike[str],
     *,
     status_runs: int = 5,
@@ -392,7 +425,6 @@ def run_repo_benchmark(
     git_exe: str | None = None,
     env: dict[str, str] | None = None,
 ) -> RepoBenchReport:
-    """Non-destructively benchmark an existing repo using a disposable temp detached worktree."""
     repo_str = os.path.abspath(os.fspath(repo_path))
     if not os.path.isdir(repo_str):
         return RepoBenchReport(
@@ -440,6 +472,7 @@ def run_repo_benchmark(
     base_tmp = os.fspath(temp_dir) if temp_dir is not None else None
     wt_root = Path(tempfile.mkdtemp(prefix="git-worktree-accel-repobench-", dir=base_tmp))
     bench_error: str | None = None
+    leftovers: list[str] = []
 
     try:
         for idx in range(max(1, worktree_runs)):
@@ -470,15 +503,20 @@ def run_repo_benchmark(
                     bench_error = f"worktree_remove_failed:{rem_res.stderr.strip()}"
                     break
                 rem_samples.append(rem_ms)
+            except subprocess.TimeoutExpired as exc:
+                bench_error = str(exc)
+                break
             finally:
-                if wt_path.exists():
-                    run_git(repo_str, ["worktree", "remove", "--force", str(wt_path)], git_exe=git_exe, env=env)
-                    _force_rmtree(wt_path)
+                if not _discard_bench_worktree(repo_str, wt_path, git_exe=git_exe, env=env):
+                    leftovers.append(str(wt_path))
     finally:
         if wt_root.exists():
             _force_rmtree(wt_root)
 
-    cleanup_verified = not wt_root.exists()
+    cleanup_verified = not wt_root.exists() and not leftovers
+    if leftovers:
+        note = f"benchmark worktree remains or is still registered: {', '.join(leftovers)}"
+        bench_error = f"{bench_error}; {note}" if bench_error else note
     if not cleanup_verified and bench_error is None:
         bench_error = "benchmark_temp_dir_remained"
 
@@ -495,6 +533,35 @@ def run_repo_benchmark(
         cleanup_verified=cleanup_verified,
         error=bench_error,
     )
+
+
+def run_repo_benchmark(
+    repo_path: str | os.PathLike[str],
+    *,
+    status_runs: int = 5,
+    worktree_runs: int = 1,
+    temp_dir: str | os.PathLike[str] | None = None,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> RepoBenchReport:
+    """Benchmark an existing repo with a temporary detached worktree, removed afterwards."""
+    try:
+        return _run_repo_benchmark(
+            repo_path,
+            status_runs=status_runs,
+            worktree_runs=worktree_runs,
+            temp_dir=temp_dir,
+            git_exe=git_exe,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return RepoBenchReport(
+            schema="git-worktree-accel.repo-bench.v1",
+            repo=os.path.abspath(os.fspath(repo_path)),
+            status="error",
+            cleanup_verified=True,
+            error=str(exc),
+        )
 
 
 def format_synthetic_bench_text(report: SyntheticBenchReport) -> str:

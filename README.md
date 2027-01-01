@@ -93,14 +93,34 @@ The exit status is 1 if any worktree was refused. Without `--apply`, you get the
 
 The branch is always kept.
 
-What is never removed:
+### What is never removed
 
-- locked worktrees, and worktrees with modified or untracked files, even with `--include-ignored`;
+These stay in place even with `--apply` and every opt-in flag. Each has a test:
+
+- locked worktrees;
+- worktrees with modified, staged or untracked files;
+- worktrees where a file on disk is marked skip-worktree or assume-unchanged, because Git hides edits to those files;
 - branches and detached commits that are not merged into the default branch on `origin`;
-- worktrees with a gitignored junction or symlink (such as a shared `node_modules`) or a nested Git repository. The scan for these goes a few directory levels deep;
-- any worktree, if the repository has no `origin` default branch. Pass `--allow-local-base` to compare with local `main` or `master` instead.
+- a worktree that has the default branch checked out, or that contains another worktree;
+- worktrees that contain a Windows junction at any depth;
+- worktrees with a gitignored symlink or nested Git repository in the top few folder levels;
+- any worktree, if the repository has no default branch on `origin`. Pass `--allow-local-base` to compare with local `main` or `master` instead.
 
-`--check-orca` also protects worktrees with live Orca sessions. If Orca cannot be reached, no merged worktree is removed.
+> **A worktree someone is using can look finished.** A new worktree with no commits yet counts as merged and clean. Only live Orca sessions can be detected, with `--check-orca`; if Orca cannot be reached, no worktree folder is removed. For any other tool, run `git worktree lock <path>` while it is in use.
+
+### Everything that deletes or overwrites
+
+| Command | What it deletes or overwrites | Guard |
+|---|---|---|
+| `prune-orphans --apply` | Git's entry for a worktree whose folder is already gone, including its staged changes and HEAD log | Refuses an entry whose commit is not on any branch or tag, and prints the commit id. `--prune-unreachable` overrides |
+| `prune-orphans --apply --remove-merged` | The whole worktree folder | The list above, and refuses gitignored files. `--include-ignored` overrides only the ignored-files refusal |
+| `bench` | Only the temporary folders and worktrees it created | Reports an error if any of them remain |
+| `apply` | Values of the 14 Git settings in this repository | `--dry-run` shows them first, and the old values are printed |
+| PowerShell script | The same Git settings, and the `-ReceiptPath` file | `-AuditOnly` leaves settings alone. Refuses an existing receipt unless you pass `-Force` |
+
+A folder on a drive that is not connected looks deleted to Git. Lock those worktrees before you prune.
+
+If a removal stops part way, the worktree is reported as `incomplete` with the number of files left, and the exit status is 1. Each Git command that reads has 30 seconds to finish and each one that writes has 10 minutes. Change that with `--git-timeout <seconds>`; `0` means no limit.
 
 `doctor` does not change your files, index, refs or config. Its squash-merge check can add unreferenced objects to `.git/objects`. Run it from the main checkout: from a linked worktree, it labels that worktree as the primary one.
 
@@ -167,6 +187,8 @@ From a clone of this repository, the PowerShell script covers audit, apply and b
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Invoke-GitWorktreeAccel.ps1 -Repos C:\code\my-repo -AuditOnly -DefenderCommands
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Invoke-GitWorktreeAccel.ps1 -Repos C:\code\my-repo -AuditOnly -Benchmark -ReceiptPath receipt.json
 ```
+
+An existing receipt is not overwritten unless you add `-Force`.
 
 ## Options
 

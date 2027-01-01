@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import subprocess
 from typing import Iterable, Sequence
 
 from .git_ops import resolve_git_common_dir, run_git
@@ -215,7 +216,7 @@ def _inspect_object_indexes(git_common_dir: Path) -> tuple[bool, int, bool]:
     return (cg_single or cg_chain), pack_count, midx_exists
 
 
-def audit_repo(
+def _audit_repo(
     repo_path: str | os.PathLike[str],
     *,
     include_fsmonitor: bool = True,
@@ -272,7 +273,21 @@ def audit_repo(
     )
 
 
-def apply_repo(
+def audit_repo(
+    repo_path: str | os.PathLike[str],
+    *,
+    include_fsmonitor: bool = True,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> RepoAuditReport:
+    """Inspect a repository's NTFS Git tuning settings without modifying anything."""
+    try:
+        return _audit_repo(repo_path, include_fsmonitor=include_fsmonitor, git_exe=git_exe, env=env)
+    except subprocess.TimeoutExpired as exc:
+        return RepoAuditReport(repo=os.path.abspath(os.fspath(repo_path)), status="error", error=str(exc))
+
+
+def _apply_repo(
     repo_path: str | os.PathLike[str],
     *,
     dry_run: bool = False,
@@ -281,8 +296,8 @@ def apply_repo(
     write_midx: bool = True,
     git_exe: str | None = None,
     env: dict[str, str] | None = None,
+    changes: dict[str, dict[str, str | None]],
 ) -> RepoApplyReport:
-    """Apply safe, repo-local NTFS Git tuning without touching working-tree files."""
     repo_str = os.path.abspath(os.fspath(repo_path))
     if not os.path.exists(repo_str):
         return RepoApplyReport(repo=repo_str, status="skipped_absent", dry_run=dry_run)
@@ -297,7 +312,6 @@ def apply_repo(
         )
 
     profile = active_profile(include_fsmonitor=include_fsmonitor)
-    changes: dict[str, dict[str, str | None]] = {}
     readback: dict[str, str | None] = {}
     errors: list[str] = []
 
@@ -393,6 +407,39 @@ def apply_repo(
         multi_pack_index_exists=midx_exists,
         errors=errors,
     )
+
+
+def apply_repo(
+    repo_path: str | os.PathLike[str],
+    *,
+    dry_run: bool = False,
+    include_fsmonitor: bool = True,
+    write_commit_graph: bool = True,
+    write_midx: bool = True,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> RepoApplyReport:
+    """Apply safe, repo-local NTFS Git tuning without touching working-tree files."""
+    changes: dict[str, dict[str, str | None]] = {}
+    try:
+        return _apply_repo(
+            repo_path,
+            dry_run=dry_run,
+            include_fsmonitor=include_fsmonitor,
+            write_commit_graph=write_commit_graph,
+            write_midx=write_midx,
+            git_exe=git_exe,
+            env=env,
+            changes=changes,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return RepoApplyReport(
+            repo=os.path.abspath(os.fspath(repo_path)),
+            status="error",
+            dry_run=dry_run,
+            changes=changes,
+            errors=[f"{exc}; stopped part way, so run apply again"],
+        )
 
 
 def _ps_single_quote(value: str) -> str:

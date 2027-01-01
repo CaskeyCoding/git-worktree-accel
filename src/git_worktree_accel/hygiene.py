@@ -21,6 +21,7 @@ DEFAULT_WORKERS = 8
 IGNORED_SCAN_MAX_DEPTH = 3
 IGNORED_SCAN_MAX_DIRS = 20000
 LOST_FILES_SHOWN = 10
+JUNCTION_TAG = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 
 MERGE_REASONS = (
     "ancestor",
@@ -122,10 +123,11 @@ class PruneAction:
     target: str
     reason: str
     executed: bool = False
-    status: str = "planned"  # "planned" | "done" | "skipped" | "refused" | "error"
+    status: str = "planned"  # "planned" | "done" | "skipped" | "refused" | "incomplete" | "error"
     detail: str = ""
     lost_file_count: int = 0
     lost_files: list[str] = field(default_factory=list)  # first LOST_FILES_SHOWN paths
+    commit: str | None = None  # commit that only this entry points to
 
 
 @dataclass
@@ -487,6 +489,71 @@ def get_dirty_count(
     return sum(1 for line in res.stdout.splitlines() if line)
 
 
+def count_hidden_files(
+    worktree_path: str,
+    *,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> int | None:
+    """Count files on disk whose edits ``git status`` cannot see, or None on failure.
+
+    These are marked skip-worktree or assume-unchanged. Marked files that are
+    absent, as in a sparse checkout, hold nothing to lose and are not counted.
+    """
+    try:
+        res = run_git(
+            worktree_path,
+            ["ls-files", "-v", "-z"],
+            git_exe=git_exe,
+            no_optional_locks=True,
+            read_only=True,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    # "S" marks skip-worktree. A lowercase tag marks assume-unchanged.
+    marked = (rec[2:] for rec in res.stdout.split("\0") if rec and (rec[0] == "S" or rec[0].islower()))
+    return sum(1 for rel in marked if os.path.lexists(os.path.join(worktree_path, rel)))
+
+
+def _find_junction(worktree_path: str) -> str | None:
+    """Return the first Windows junction at any depth, or None.
+
+    Git leaves junctions behind when it removes a worktree, and does not list
+    one whose target is empty, so look on disk instead of asking Git.
+    """
+    pending = [worktree_path]
+    while pending:
+        with os.scandir(pending.pop()) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=False)
+                if getattr(st, "st_reparse_tag", 0) == JUNCTION_TAG:
+                    return os.path.relpath(entry.path, worktree_path)
+                if stat.S_ISDIR(st.st_mode) and not is_link_stat(st):
+                    pending.append(entry.path)
+    return None
+
+
+def _count_remaining_files(path: str) -> int:
+    """Count files left under path without entering junctions or symlinks."""
+    count = 0
+    pending = [path]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as it:
+                for entry in it:
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(st.st_mode) and not is_link_stat(st):
+                        pending.append(entry.path)
+                    else:
+                        count += 1
+        except OSError:
+            continue
+    return count
+
+
 def list_untracked_files(
     worktree_path: str,
     *,
@@ -821,6 +888,16 @@ def classify_worktree(
         wt.category = "dirty"
         wt.reason = f"dirty ({wt.dirty_count})"
         return wt
+    hidden = count_hidden_files(wt.path, git_exe=git_exe, env=env)
+    if hidden is None:
+        wt.category = "dirty"
+        wt.reason = "status-error"
+        return wt
+    if hidden > 0:
+        wt.category = "dirty"
+        wt.dirty_count = hidden
+        wt.reason = f"{hidden} file(s) marked skip-worktree or assume-unchanged, which can hide edits"
+        return wt
 
     if wt.detached or not wt.branch:
         if wt.detached and base_ref:
@@ -869,7 +946,7 @@ def classify_worktree(
     return wt
 
 
-def inspect_repo(
+def _inspect_repo(
     repo_path: str | os.PathLike[str],
     *,
     active_paths: dict[str, str] | None = None,
@@ -880,7 +957,6 @@ def inspect_repo(
     git_exe: str | None = None,
     env: dict[str, str] | None = None,
 ) -> RepoHygieneReport:
-    """Produce a complete, strictly read-only hygiene report for one repository."""
     repo_str = os.path.abspath(os.fspath(repo_path))
     active_map = active_paths or {}
     name = os.path.basename(os.path.normpath(repo_str))
@@ -929,6 +1005,19 @@ def inspect_repo(
     all_wt_paths = [wt.path for wt in entries]
 
     def _classify(entry: WorktreeEntry) -> WorktreeEntry:
+        try:
+            _classify_entry(entry)
+        except subprocess.TimeoutExpired as exc:
+            entry.category = "protected"
+            entry.removable = False
+            entry.reason = str(exc)
+            errors.append(f"{entry.path}: {exc}")
+        else:
+            if entry.reason == "status-error":
+                errors.append(f"{entry.path}: git status failed or timed out")
+        return entry
+
+    def _classify_entry(entry: WorktreeEntry) -> None:
         classify_worktree(
             entry,
             repo_path=repo_str,
@@ -947,7 +1036,6 @@ def inspect_repo(
                 entry.category = "protected"
                 entry.removable = False
                 entry.reason = f"{shown} ({entry.reason})"
-        return entry
 
     max_workers = max(1, min(workers, len(entries) or 1))
     if max_workers > 1 and len(entries) > 2:
@@ -994,12 +1082,266 @@ def inspect_repo(
     )
 
 
+def inspect_repo(
+    repo_path: str | os.PathLike[str],
+    *,
+    active_paths: dict[str, str] | None = None,
+    stale_days: float = DEFAULT_STALE_DAYS,
+    allow_local_base: bool = False,
+    workers: int = DEFAULT_WORKERS,
+    active_check_unavailable: bool = False,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> RepoHygieneReport:
+    """Report on one repository without changing its files, index, refs or config."""
+    try:
+        return _inspect_repo(
+            repo_path,
+            active_paths=active_paths,
+            stale_days=stale_days,
+            allow_local_base=allow_local_base,
+            workers=workers,
+            active_check_unavailable=active_check_unavailable,
+            git_exe=git_exe,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        path = os.path.abspath(os.fspath(repo_path))
+        return RepoHygieneReport(
+            name=os.path.basename(path),
+            path=path,
+            primary=PrimaryStatus(
+                path=path, branch="UNKNOWN", default_branch=None, base_ref=None, head_date=None,
+                base_date=None, behind=None, ahead=None, dirty_count=None, head_lag_days=None, is_stale=False,
+            ),
+            total_worktrees=0, linked_worktrees=0, prunable=0, locked=0, removable=0,
+            protected=0, dirty=0, detached=0, unmerged=0, agent_active=0,
+            errors=[str(exc)],
+        )
+
+
+def _list_prunable_ids(
+    repo_path: str,
+    *,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Ask Git which ``.git/worktrees`` entries a prune would delete, as ``{id: reason}``."""
+    res = run_git(
+        repo_path,
+        ["worktree", "prune", "--dry-run", "--verbose"],
+        git_exe=git_exe,
+        read_only=True,
+        env=env,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"worktree prune preview failed: {res.stderr.strip() or res.returncode}")
+    found: dict[str, str] = {}
+    # Git has printed this list on stdout in some versions and stderr in others.
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        match = re.match(r"Removing worktrees/([^:]+): (.*)", line)
+        if match:
+            found[match.group(1)] = match.group(2)
+    return found
+
+
+def _find_unsaved_commit(
+    repo_path: str,
+    admin_path: Path,
+    listed: WorktreeEntry | None,
+    *,
+    git_exe: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(saved, commit)`` for the commit a worktree entry points to.
+
+    ``saved`` is True only if a branch or tag reaches that commit, or if the
+    entry is on a branch that has no commits yet.
+    """
+
+    def read(*parts: str) -> str:
+        try:
+            return admin_path.joinpath(*parts).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
+    head = read("HEAD")
+    commit: str | None = head if re.fullmatch(r"[0-9a-f]{40,64}", head) else None
+    on_branch = head.startswith("ref: refs/heads/") and head != "ref: refs/heads/.invalid"
+    if head == "ref: refs/heads/.invalid" and listed is not None:
+        # The reftable format keeps the real HEAD elsewhere, so use Git's answer.
+        commit = listed.head or None
+    if on_branch:
+        ref = head[len("ref: "):]
+        res = run_git(
+            repo_path, ["rev-parse", "--verify", "--quiet", ref], git_exe=git_exe, read_only=True, env=env
+        )
+        if res.returncode == 0:
+            return True, None
+        # The branch is gone. The last HEAD log line still names its commit.
+        log = read("logs", "HEAD").splitlines()
+        fields = log[-1].split(" ") if log else []
+        commit = fields[1] if len(fields) > 1 else None
+        if commit is None:
+            return True, None
+    if commit is None:
+        return False, None
+    res = run_git(
+        repo_path,
+        ["for-each-ref", "--count=1", "--contains", commit, "refs/heads", "refs/tags", "refs/remotes"],
+        git_exe=git_exe,
+        read_only=True,
+        env=env,
+    )
+    return (res.returncode == 0 and bool(res.stdout.strip())), commit
+
+
+def _prune_metadata(
+    report: RepoHygieneReport,
+    *,
+    dry_run: bool,
+    prune_unreachable: bool,
+    errors: list[str],
+    git_exe: str | None,
+    env: dict[str, str] | None,
+) -> list[PruneAction]:
+    """Plan or run ``git worktree prune``, keeping entries that hold an unsaved commit."""
+    reasons = _list_prunable_ids(report.path, git_exe=git_exe, env=env)
+    common_dir = resolve_git_common_dir(report.path, git_exe=git_exe, env=env)
+    if not reasons:
+        return []
+    if common_dir is None:
+        raise RuntimeError("could not find the .git directory")
+    targets = {a.name: str(Path(a.gitdir_target).parent) for a in report.admin_entries if a.gitdir_target}
+    listed = {norm_path(wt.path): wt for wt in report.worktrees}
+
+    actions: list[PruneAction] = []
+    admin_paths: dict[int, Path] = {}
+    for name, reason in reasons.items():
+        admin_path = common_dir / "worktrees" / name
+        target = targets.get(name, str(admin_path))
+        action = PruneAction(kind="prune_metadata", target=target, reason=reason)
+        saved, commit = _find_unsaved_commit(
+            report.path, admin_path, listed.get(norm_path(target)), git_exe=git_exe, env=env
+        )
+        if not saved:
+            action.commit = commit
+            if commit:
+                action.detail = (
+                    f"commit {commit} is not on any branch or tag; "
+                    f"save it with: git branch <name> {commit}"
+                )
+            else:
+                action.detail = "could not read which commit this entry points to"
+            if not prune_unreachable:
+                action.status = "refused"
+                action.detail += "; or pass --prune-unreachable"
+        admin_paths[id(action)] = admin_path
+        actions.append(action)
+
+    approved = [a for a in actions if a.status != "refused"]
+    if dry_run or not approved:
+        return actions
+
+    # "git worktree prune" has no way to name entries, but it skips locked ones.
+    # If this process dies here, a refused entry stays locked, which keeps it.
+    locks: list[Path] = []
+    failure = ""
+    try:
+        for action in actions:
+            if action.status == "refused":
+                lock = admin_paths[id(action)] / "locked"
+                with lock.open("x", encoding="utf-8") as fh:
+                    fh.write("git-worktree-accel: holds a commit that may not be saved elsewhere")
+                locks.append(lock)
+        res = run_git(report.path, ["worktree", "prune"], git_exe=git_exe, env=env)
+        if res.returncode != 0:
+            failure = res.stderr.strip() or f"exit {res.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failure = str(exc)
+    finally:
+        for lock in locks:
+            try:
+                lock.unlink()
+            except OSError as exc:
+                errors.append(f"could not unlock {lock.parent}: {exc}")
+
+    for action in approved:
+        action.executed = True
+        if admin_paths[id(action)].exists():
+            action.status = "error"
+            action.detail = failure or "Git kept this entry"
+            errors.append(f"worktree prune failed for {action.target}: {action.detail}")
+        else:
+            action.status = "done"
+    return actions
+
+
+def _is_listed(
+    repo_path: str, worktree_path: str, *, git_exe: str | None, env: dict[str, str] | None
+) -> bool:
+    """Return True if Git still has an entry for worktree_path, or cannot say."""
+    try:
+        res = run_git(repo_path, ["worktree", "list", "--porcelain"], git_exe=git_exe, read_only=True, env=env)
+    except subprocess.TimeoutExpired:
+        return True
+    key = norm_path(worktree_path)
+    return res.returncode != 0 or any(norm_path(e.path) == key for e in parse_worktree_porcelain(res.stdout))
+
+
+def _remove_worktree(
+    report: RepoHygieneReport,
+    wt: WorktreeEntry,
+    action: PruneAction,
+    lost: list[str],
+    *,
+    git_exe: str | None,
+    env: dict[str, str] | None,
+) -> None:
+    """Run ``git worktree remove``, then check the disk instead of trusting the exit status."""
+    action.executed = True
+    problem = ""
+    try:
+        res = run_git(report.path, ["worktree", "remove", wt.path], git_exe=git_exe, env=env)
+        if res.returncode != 0:
+            problem = res.stderr.strip() or f"exit {res.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        problem = str(exc)
+
+    if not os.path.lexists(wt.path):
+        if not problem or not _is_listed(report.path, wt.path, git_exe=git_exe, env=env):
+            action.status = "done"
+            return
+        action.status = "incomplete"
+        action.detail = f"{problem}; the folder is gone, and prune-orphans --apply clears a leftover Git entry"
+        return
+
+    intact = (
+        bool(problem)
+        and os.path.lexists(os.path.join(wt.path, ".git"))
+        and get_dirty_count(wt.path, git_exe=git_exe, env=env) == 0
+        and list_untracked_files(wt.path, git_exe=git_exe, env=env) == lost
+    )
+    if intact:
+        action.status = "error"
+        action.detail = f"{problem}; nothing was deleted"
+        return
+    action.status = "incomplete"
+    saved = f"branch {wt.branch}" if wt.branch else f"commit {wt.head}"
+    action.detail = (
+        f"{problem or 'Git reported success but left the folder'}; "
+        f"{_count_remaining_files(wt.path)} file(s) remain in the folder. "
+        f"Committed work is still on {saved}. Check the folder, then delete it by hand"
+    )
+
+
 def prune_orphans(
     repo_path: str | os.PathLike[str],
     *,
     apply: bool = False,
     remove_merged: bool = False,
     include_ignored: bool = False,
+    prune_unreachable: bool = False,
     allow_local_base: bool = False,
     active_paths: dict[str, str] | None = None,
     active_check_unavailable: bool = False,
@@ -1011,6 +1353,8 @@ def prune_orphans(
     - Never touches locked worktrees, active branches, dirty trees, or unmerged worktrees.
     - When ``apply=False`` (default), performs zero mutations.
     - When ``apply=True``, runs ``git worktree prune`` for missing/prunable entries.
+      An entry whose commit no branch or tag reaches is refused unless
+      ``prune_unreachable=True``.
     - Only when both ``apply=True`` and ``remove_merged=True`` are set does it
       remove verified clean merged worktrees via ``git worktree remove`` (never ``--force``).
     - A merged worktree holding untracked or gitignored files is refused unless
@@ -1039,39 +1383,20 @@ def prune_orphans(
         elif wt.category in ("dirty", "unmerged", "detached", "protected"):
             skipped_active_or_dirty.append(f"{wt.path} ({wt.category}: {wt.reason})")
 
-    has_prunable = report.prunable > 0 or report.orphan_admin_entries > 0
-    if has_prunable:
-        prunable_targets: list[str] = []
-        seen_targets: set[str] = set()
-        for wt in report.worktrees:
-            if wt.category == "prunable":
-                key = norm_path(wt.path)
-                if key not in seen_targets:
-                    seen_targets.add(key)
-                    prunable_targets.append(wt.path)
-        for adm in report.admin_entries:
-            if adm.orphan and not adm.locked:
-                candidate = str(Path(adm.gitdir_target).parent) if adm.gitdir_target else adm.admin_path
-                key = norm_path(candidate)
-                if key not in seen_targets:
-                    seen_targets.add(key)
-                    prunable_targets.append(candidate)
-        target_summary = ", ".join(prunable_targets) if prunable_targets else ".git/worktrees"
-        action = PruneAction(
-            kind="prune_metadata",
-            target=target_summary,
-            reason=f"{report.prunable} prunable worktree(s), {report.orphan_admin_entries} orphan admin dir(s)",
-        )
-        if not dry_run:
-            res = run_git(report.path, ["worktree", "prune"], git_exe=git_exe, env=env)
-            action.executed = True
-            if res.returncode == 0:
-                action.status = "done"
-            else:
-                action.status = "error"
-                action.detail = res.stderr.strip() or f"exit {res.returncode}"
-                errors.append(f"worktree prune failed: {action.detail}")
-        actions.append(action)
+    if not report.errors or report.worktrees:
+        try:
+            actions.extend(
+                _prune_metadata(
+                    report,
+                    dry_run=dry_run,
+                    prune_unreachable=prune_unreachable,
+                    errors=errors,
+                    git_exe=git_exe,
+                    env=env,
+                )
+            )
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"metadata was not pruned: {exc}")
 
     if remove_merged:
         for wt in report.worktrees:
@@ -1083,9 +1408,21 @@ def prune_orphans(
                 reason=wt.reason,
             )
             lost = list_untracked_files(wt.path, git_exe=git_exe, env=env)
+            try:
+                junction = _find_junction(wt.path)
+                scan_error = ""
+            except OSError as exc:
+                junction, scan_error = None, str(exc)
             if lost is None:
                 action.status = "refused"
                 action.detail = "could not list untracked and ignored files"
+            elif junction or scan_error:
+                action.status = "refused"
+                action.detail = (
+                    f"{junction} is a junction, which Git would leave behind"
+                    if junction
+                    else f"could not check for junctions: {scan_error}"
+                )
             else:
                 action.lost_file_count = len(lost)
                 action.lost_files = lost[:LOST_FILES_SHOWN]
@@ -1095,18 +1432,14 @@ def prune_orphans(
             if not dry_run and action.status != "refused":
                 # Re-verify cleanliness right before non-forced removal.
                 dirty_now = get_dirty_count(wt.path, git_exe=git_exe, env=env)
-                if dirty_now != 0:
+                hidden_now = count_hidden_files(wt.path, git_exe=git_exe, env=env)
+                if dirty_now != 0 or hidden_now != 0:
                     action.status = "skipped"
                     action.detail = "worktree became dirty or unreadable before removal"
                     skipped_active_or_dirty.append(f"{wt.path} (recheck-dirty)")
                 else:
-                    res = run_git(report.path, ["worktree", "remove", wt.path], git_exe=git_exe, env=env)
-                    action.executed = True
-                    if res.returncode == 0:
-                        action.status = "done"
-                    else:
-                        action.status = "error"
-                        action.detail = res.stderr.strip() or f"exit {res.returncode}"
+                    _remove_worktree(report, wt, action, lost or [], git_exe=git_exe, env=env)
+                    if action.status != "done":
                         errors.append(f"worktree remove failed for {wt.path}: {action.detail}")
             actions.append(action)
 

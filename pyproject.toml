@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "git-worktree-accel"
 version = "0.1.2"
-description = "Find and safely clean up Git worktrees left behind by parallel coding agents, and tune git status on Windows."
+description = "Find Git worktrees left behind by parallel coding agents, remove the merged ones, and tune git status on Windows."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

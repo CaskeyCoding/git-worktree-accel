@@ -9,12 +9,16 @@ import stat
 import subprocess
 from typing import Iterable, Sequence
 
-DEFAULT_GIT_TIMEOUT = 30.0
+DEFAULT_READ_TIMEOUT = 30.0
+# Adding or removing a large worktree on Windows can take minutes, and stopping
+# it part way leaves a partial folder, so writes get a much longer limit.
+DEFAULT_WRITE_TIMEOUT = 600.0
 REPARSE_POINT_FLAG = 0x400
 
 READ_ONLY_SUBCOMMANDS = frozenset({
     "cherry",
     "config",
+    "for-each-ref",
     "log",
     "ls-files",
     "merge-base",
@@ -41,6 +45,50 @@ BANNED_SUBCOMMANDS = frozenset({
     "stash",
     "switch",
 })
+
+
+_timeout_override: float | None = None
+
+
+class GitTimeoutError(subprocess.TimeoutExpired):
+    """A Git command that was stopped because it ran past the time limit."""
+
+    def __str__(self) -> str:
+        name = " ".join(str(part) for part in self.cmd[:2])
+        return f"git {name} timed out after {self.timeout:g} s (raise the limit with --git-timeout)"
+
+
+def set_git_timeout(seconds: float | None) -> None:
+    """Set one limit for every Git command. None restores the defaults, 0 removes the limit."""
+    global _timeout_override
+    _timeout_override = seconds
+
+
+def _effective_timeout(timeout: float | None, read_only: bool) -> float | None:
+    if timeout is None:
+        timeout = _timeout_override
+    if timeout is None:
+        timeout = DEFAULT_READ_TIMEOUT if read_only else DEFAULT_WRITE_TIMEOUT
+    return timeout or None
+
+
+def _stop_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Stop Git. On Windows git.exe can be a launcher, so stop its children as well."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    proc.kill()
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def norm_path(path: str | os.PathLike[str]) -> str:
@@ -85,12 +133,15 @@ def run_git(
     args: Sequence[str],
     *,
     git_exe: str | None = None,
-    timeout: float = DEFAULT_GIT_TIMEOUT,
+    timeout: float | None = None,
     no_optional_locks: bool = False,
     read_only: bool = False,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute git with ``shell=False`` and safety guards."""
+    """Execute git with ``shell=False`` and safety guards.
+
+    Raises GitTimeoutError when the command runs past its limit.
+    """
     if not args:
         raise ValueError("git args must not be empty")
     subcmd = args[0]
@@ -99,7 +150,8 @@ def run_git(
     if read_only:
         if subcmd not in READ_ONLY_SUBCOMMANDS:
             raise ValueError(f"Refused non-read-only git subcommand: {subcmd!r}")
-        if subcmd == "worktree" and (len(args) < 2 or args[1] != "list"):
+        is_prune_preview = list(args[1:3]) == ["prune", "--dry-run"]
+        if subcmd == "worktree" and not is_prune_preview and (len(args) < 2 or args[1] != "list"):
             raise ValueError(f"Refused mutating git worktree subcommand: {list(args)!r}")
         if subcmd == "config" and not any(flag in args[1:] for flag in ("--get", "--get-all", "--list", "-l")):
             raise ValueError(f"Refused mutating git config invocation: {list(args)!r}")
@@ -116,17 +168,26 @@ def run_git(
         cmd.extend(["-C", os.fspath(repo_path)])
     cmd.extend(args)
 
-    return subprocess.run(
+    limit = _effective_timeout(timeout, read_only)
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         env=env if env is not None else git_env(),
         shell=False,
-        check=False,
     )
+    try:
+        out, err = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _stop_process_tree(proc)
+        raise GitTimeoutError(list(args), limit or 0.0) from None
+    except BaseException:
+        proc.kill()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def resolve_git_common_dir(

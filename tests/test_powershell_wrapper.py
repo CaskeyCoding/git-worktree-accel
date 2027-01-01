@@ -111,3 +111,30 @@ def test_powershell_wrapper_audit_apply_defender_and_benchmark(
     assert receipt["benchmark"]["status"] == "ok"
     assert receipt["benchmark"]["cleanup_verified"] is True
     assert not os.path.exists(receipt["benchmark"]["worktree_path"])
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell not available")
+def test_receipt_is_not_overwritten_without_force(tmp_path: Path, git_env_fixture: dict[str, str]) -> None:
+    assert POWERSHELL is not None
+    repo = tmp_path / "ps-repo"
+    init_synthetic_repo(repo, git_env_fixture, with_commit=True)
+    receipt = tmp_path / "existing.json"
+    receipt.write_text("mine", encoding="utf-8")
+    cmd = [
+        POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PS_SCRIPT),
+        "-Repos", str(repo), "-NoFsmonitor", "-ReceiptPath", str(receipt),
+    ]
+
+    refused = subprocess.run(cmd, env=git_env_fixture, capture_output=True, text=True, timeout=60)
+    assert receipt.read_text(encoding="utf-8") == "mine"
+    assert refused.returncode == 1
+    assert "-Force" in refused.stderr
+    gc_auto = subprocess.run(
+        ["git", "-C", str(repo), "config", "--local", "--get", "gc.auto"],
+        env=git_env_fixture, capture_output=True, text=True,
+    )
+    assert gc_auto.stdout == ""  # refused before changing anything
+
+    forced = subprocess.run([*cmd, "-Force"], env=git_env_fixture, capture_output=True, text=True, timeout=60)
+    assert forced.returncode == 0, forced.stderr
+    assert json.loads(receipt.read_text(encoding="utf-8"))["repos"][0]["status"] == "ok"

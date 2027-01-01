@@ -33,7 +33,11 @@ Repository path to benchmark when -Benchmark is specified (defaults to the first
 path in -Repos).
 
 .PARAMETER ReceiptPath
-Optional path to write the UTF-8 JSON receipt.
+Optional path to write the UTF-8 JSON receipt. An existing file is not
+overwritten unless -Force is given.
+
+.PARAMETER Force
+Allow -ReceiptPath to overwrite an existing file.
 #>
 [CmdletBinding()]
 param(
@@ -43,7 +47,8 @@ param(
     [switch]$DefenderCommands,
     [switch]$Benchmark,
     [string]$BenchmarkRepo = '',
-    [string]$ReceiptPath = ''
+    [string]$ReceiptPath = '',
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -365,6 +370,15 @@ function Invoke-WorktreeBenchmark {
 
 if ($env:GIT_WORKTREE_ACCEL_TEST_MODE -eq '1') {
     return
+}
+
+# Check before changing anything, so a refused run has no side effects.
+if (-not [string]::IsNullOrWhiteSpace($ReceiptPath) -and -not $Force) {
+    $existingReceipt = [System.IO.Path]::GetFullPath($ReceiptPath)
+    if (Test-Path -LiteralPath $existingReceipt) {
+        [Console]::Error.WriteLine("Receipt already exists: $existingReceipt. Pass -Force to overwrite it.")
+        exit 1
+    }
 }
 
 [string[]]$targetRepos = if ($PSBoundParameters.ContainsKey('Repos') -and $null -ne $Repos -and $Repos.Count -gt 0) {

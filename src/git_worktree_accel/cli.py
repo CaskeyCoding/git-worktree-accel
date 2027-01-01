@@ -6,6 +6,7 @@ import argparse
 from dataclasses import asdict
 import json
 import os
+import subprocess
 import sys
 from typing import Sequence
 
@@ -16,7 +17,7 @@ from .bench import (
     run_repo_benchmark,
     run_synthetic_benchmark,
 )
-from .git_ops import discover_repos, resolve_repo_toplevel
+from .git_ops import DEFAULT_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT, discover_repos, resolve_repo_toplevel, set_git_timeout
 from .hygiene import (
     DEFAULT_STALE_DAYS,
     DEFAULT_WORKERS,
@@ -35,6 +36,13 @@ from .tuning import (
 )
 
 
+def _toplevel_or_none(path: str) -> object | None:
+    try:
+        return resolve_repo_toplevel(path)
+    except subprocess.TimeoutExpired:
+        return None  # The command itself then reports the timeout for this path.
+
+
 def _resolve_target_repos(
     paths: Sequence[str],
     *,
@@ -46,7 +54,7 @@ def _resolve_target_repos(
         seen: set[str] = set()
         for raw in paths:
             expanded = os.path.abspath(os.path.expanduser(raw))
-            top = resolve_repo_toplevel(expanded) if os.path.isdir(expanded) else None
+            top = _toplevel_or_none(expanded) if os.path.isdir(expanded) else None
             target = str(top) if top is not None else expanded
             key = os.path.normcase(os.path.normpath(target))
             if key not in seen:
@@ -60,7 +68,7 @@ def _resolve_target_repos(
         return resolved
 
     cwd = os.getcwd()
-    top = resolve_repo_toplevel(cwd)
+    top = _toplevel_or_none(cwd)
     return [str(top) if top is not None else cwd]
 
 
@@ -174,6 +182,7 @@ def _cmd_prune_orphans(args: argparse.Namespace) -> int:
             apply=do_apply,
             remove_merged=args.remove_merged,
             include_ignored=args.include_ignored,
+            prune_unreachable=args.prune_unreachable,
             allow_local_base=args.allow_local_base,
             active_paths=active_paths,
             active_check_unavailable=active_unavailable,
@@ -187,6 +196,7 @@ def _cmd_prune_orphans(args: argparse.Namespace) -> int:
             "dry_run": not do_apply,
             "remove_merged": bool(args.remove_merged),
             "include_ignored": bool(args.include_ignored),
+            "prune_unreachable": bool(args.prune_unreachable),
             "active_session_check": active_note,
             "repos": [asdict(r) for r in reports],
         })
@@ -210,14 +220,18 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             print(format_repo_bench_text(report))
         return 0 if (report.status == "ok" and report.cleanup_verified) else 1
 
-    report = run_synthetic_benchmark(
-        file_count=args.files,
-        commit_count=args.commits,
-        status_runs=args.runs,
-        worktree_runs=args.worktree_runs,
-        include_fsmonitor=args.with_fsmonitor,
-        keep_temp=args.keep_temp,
-    )
+    try:
+        report = run_synthetic_benchmark(
+            file_count=args.files,
+            commit_count=args.commits,
+            status_runs=args.runs,
+            worktree_runs=args.worktree_runs,
+            include_fsmonitor=args.with_fsmonitor,
+            keep_temp=args.keep_temp,
+        )
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"Benchmark failed: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         _emit_json(asdict(report))
     else:
@@ -225,12 +239,19 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0 if report.cleanup_verified else 1
 
 
+def _timeout_seconds(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="git-worktree-accel",
         description=(
-            "Find and safely clean up Git worktrees left behind by parallel "
-            "coding agents, and tune git status on Windows."
+            "Find Git worktrees left behind by parallel coding agents, remove the "
+            "merged ones, and tune git status on Windows."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -330,17 +351,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_prune.add_argument(
         "--apply",
         action="store_true",
-        help="Execute safe pruning (prunes missing/orphan metadata; never touches locked or dirty worktrees).",
+        help=(
+            "Clear Git's entries for worktree folders that no longer exist. Refuses an entry "
+            "whose commit is not on any branch or tag."
+        ),
     )
     p_prune.add_argument(
         "--remove-merged",
         action="store_true",
-        help="Also remove clean, unlocked, verified-merged linked worktrees (requires --apply to execute).",
+        help=(
+            "Also remove clean, unlocked, merged worktrees (with --apply). By default it refuses "
+            "worktrees that hold gitignored files. A new worktree with no commits counts as merged, "
+            "and only live Orca sessions can be detected (--check-orca), so lock a worktree that "
+            "another tool is using."
+        ),
     )
     p_prune.add_argument(
         "--include-ignored",
         action="store_true",
         help="With --remove-merged, also remove worktrees that hold gitignored files such as .env, deleting those files.",
+    )
+    p_prune.add_argument(
+        "--prune-unreachable",
+        action="store_true",
+        help="With --apply, also clear entries that hold the only reference to a commit. Prints each commit id.",
     )
     p_prune.add_argument(
         "--allow-local-base",
@@ -377,12 +411,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     p_bench.set_defaults(func=_cmd_bench)
 
+    for command in (p_audit, p_apply, p_doc, p_prune, p_bench):
+        command.add_argument(
+            "--git-timeout",
+            type=_timeout_seconds,
+            metavar="SECONDS",
+            help=(
+                "Time limit for each Git command; 0 means no limit "
+                f"(default: {DEFAULT_READ_TIMEOUT:g} for reads, {DEFAULT_WRITE_TIMEOUT:g} for writes)."
+            ),
+        )
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    set_git_timeout(args.git_timeout)
     return int(args.func(args))
 
 

@@ -222,6 +222,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0 if report.cleanup_verified else 1
 
 
+HELP_EPILOG = (
+    "Docs and updates: https://github.com/CaskeyCoding/git-worktree-accel "
+    "(star on GitHub to bookmark releases)"
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="git-worktree-accel",
@@ -229,6 +235,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Zero-dependency Windows NTFS Git worktree accelerator, "
             "parallel-agent hygiene doctor, and benchmark harness."
         ),
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 

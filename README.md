@@ -1,11 +1,14 @@
 # git-worktree-accel
 
 [![CI](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml/badge.svg)](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml)
+[![Release: v0.1.0](https://img.shields.io/github/v/release/CaskeyCoding/git-worktree-accel)](https://github.com/CaskeyCoding/git-worktree-accel/releases/tag/v0.1.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Zero-dependency Windows NTFS Git worktree accelerator, parallel-agent worktree hygiene doctor, and reproducible benchmark harness.
 
 Built for Windows developers running parallel coding agents (Claude Code, Codex CLI, Cursor, Orca, or raw `git worktree`) where default Git settings and NTFS metadata walks turn `git status` and `git worktree add` into a bottleneck.
+
+See the [Solo-Fleet Engineering Guide](https://caskeycoding.com/guides/solo-fleet) for how worktree acceleration and hygiene checks fit into parallel-agent workflows.
 
 ## Quickstart
 
@@ -42,6 +45,8 @@ git-worktree-accel prune-orphans . --apply
 # 6. Run a reproducible baseline-vs-tuned synthetic NTFS benchmark
 git-worktree-accel bench --files 500 --commits 15
 ```
+
+If this tool is useful in your workflow, star [CaskeyCoding/git-worktree-accel](https://github.com/CaskeyCoding/git-worktree-accel) on GitHub to bookmark updates.
 
 ## Benchmark (Windows NTFS)
 
@@ -127,4 +132,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Invoke-GitWorktr
 
 ## License
 
-MIT License — Copyright (c) 2026 Eric Caskey. See [LICENSE](LICENSE).
+MIT License - Copyright (c) 2026 Eric Caskey. See [LICENSE](LICENSE).

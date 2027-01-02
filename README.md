@@ -37,7 +37,7 @@ Repository: C:\demo\shop
       git -C C:/demo/shop log --oneline refs/remotes/origin/main..refs/heads/claude/new-api
 
   KEEP worktree C:/demo/codex/spike
-    why: commit 197b97cf070f8d38186c6b70142137eaae1314a0 is not on any branch, tag or remote branch
+    why: commit 197b97cf070f8d38186c6b70142137eaae1314a0 is not on any branch or remote branch
     why: not confirmed as merged into origin/main
     to look closer or save work:
       git -C C:/demo/shop branch rescue-197b97cf070f 197b97cf070f8d38186c6b70142137eaae1314a0
@@ -93,7 +93,7 @@ Each rule has a test. If a check fails or times out, the entry is kept.
 - **Linked folders:** a Windows junction at any depth.
 - **Stashes:** a stash made on its branch, or an autostash. A stash that names no branch keeps every entry.
 - **Unfinished operations:** a rebase, merge, cherry-pick, revert or bisect.
-- **Commits:** a detached commit that is on no branch, tag or remote branch, or refs that exist only in that worktree.
+- **Commits:** a detached commit that is on no branch or remote branch, even if a tag holds it, or refs that exist only in that worktree.
 - **Merges that are not confirmed:** this includes a branch that was deleted on the remote, and a repository with no default branch on `origin`. Pass `--allow-local-base` to compare with local `main` or `master` instead.
 - **Moved folders:** a folder that is missing, unreadable, or belongs to another worktree.
 - **In use:** locked, on the default branch, or the folder you are in.

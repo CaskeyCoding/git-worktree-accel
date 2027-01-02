@@ -377,10 +377,10 @@ def check_merged(ctx: Context, entry: Entry) -> CheckResult:
         return [Blocker("not-merged", "it has no commits, so nothing can be confirmed as merged")]
     found = []
     if entry.branch is None:
-        args = ["for-each-ref", "--count=1", "--contains", entry.head, "refs/heads", "refs/tags", "refs/remotes"]
+        args = ["for-each-ref", "--count=1", "--contains", entry.head, "refs/heads", "refs/remotes"]
         if not run_git(ctx.repo, args).stdout.strip():
             found.append(
-                Blocker("unsaved-commit", f"commit {entry.head} is not on any branch, tag or remote branch")
+                Blocker("unsaved-commit", f"commit {entry.head} is not on any branch or remote branch")
             )
     if ctx.base_ref is None:
         found.append(Blocker("not-merged", "no default branch on origin to compare with"))

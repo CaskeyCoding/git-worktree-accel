@@ -296,6 +296,17 @@ def test_detached_commit_on_no_branch_or_remote_is_kept(repo: Repo) -> None:
     assert f" branch rescue-{sha[:12]} {sha}" in entry.commands[0]
 
 
+def test_detached_commit_held_only_by_a_tag_is_kept(repo: Repo) -> None:
+    """Even when the same change has landed, a tag alone does not count as a branch or remote."""
+    wt = repo.add("loose", detach=True)
+    repo.git("tag", "keepsake", repo.commit(wt))
+    repo.git("commit", "-q", "--allow-empty", "-m", "other work")
+    repo.git("merge", "-q", "--squash", "keepsake")
+    repo.git("commit", "-q", "-m", "squash")
+    repo.git("push", "-q", "origin", "main")
+    assert codes(repo.entry("loose")) == {"unsaved-commit"}
+
+
 def test_detached_commit_on_another_branch_is_not_called_unsaved(repo: Repo) -> None:
     wt = repo.add("loose", detach=True)
     repo.git("branch", "saved", repo.commit(wt))

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 from typing import Iterable, Mapping, Sequence
@@ -17,12 +17,15 @@ REPARSE_POINT_FLAG = 0x400
 READ_ONLY_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("config", "--null", "--get"),
     ("config", "--null", "--name-only", "--get-regexp"),
+    ("diff-index", "--cached", "--name-only", "-z"),
     ("diff-tree", "-r", "-z", "--raw"),
     ("for-each-ref",),
     ("log",),
     ("ls-files", "-s", "-v", "-z"),
+    ("ls-remote", "--symref"),
     ("merge-base",),
     ("rev-list", "--left-right", "--count"),
+    ("rev-list", "--ignore-missing", "--stdin"),
     ("rev-parse",),
     ("status", "--porcelain"),
     ("worktree", "list", "--porcelain", "-z"),
@@ -30,12 +33,15 @@ READ_ONLY_COMMANDS: tuple[tuple[str, ...], ...] = (
 
 # Inherited variables such as GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE point Git
 # at another repository, so none are passed on except the ones that choose
-# which user and system config files to read.
+# which user and system config files to read, and how to start ssh.
 KEPT_GIT_VARIABLES = frozenset({
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_SYSTEM",
     "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
 })
 
 # Any command that reads the index can start the fsmonitor daemon or hook, which
@@ -65,9 +71,52 @@ def is_link_stat(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & REPARSE_POINT_FLAG)
 
 
-def find_git_exe() -> str:
-    """Resolve the git executable without invoking a shell."""
-    found = shutil.which("git")
+def _off_limits(folder: str) -> tuple[str, bool]:
+    """Return the folder, or the whole checkout around it, and whether it is a checkout."""
+    folder = os.path.realpath(folder)
+    current = folder
+    while True:
+        if os.path.lexists(os.path.join(current, ".git")):
+            return norm_path(current), True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return norm_path(folder), False
+        current = parent
+
+
+@lru_cache(maxsize=None)
+def _search_path(name: str, suffixes: tuple[str, ...], search: str, avoid: tuple[str, ...]) -> str | None:
+    blocked = [_off_limits(folder) for folder in avoid]
+    for raw in search.split(os.pathsep):
+        folder = raw.strip('"')
+        if not os.path.isabs(folder):
+            continue  # an empty or relative entry means the current folder
+        real = norm_path(os.path.realpath(folder))
+        if any(real == root or (whole and real.startswith(root.rstrip(os.sep) + os.sep)) for root, whole in blocked):
+            continue
+        for suffix in suffixes:
+            candidate = os.path.join(folder, name + suffix)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def find_program(name: str, target: str | os.PathLike[str], suffixes: tuple[str, ...] = (".exe",)) -> str | None:
+    """Return the absolute path of a program on PATH, or None.
+
+    Windows looks in the current folder first, so a cloned repository could supply
+    its own git.exe. This never looks in the current folder or in ``target``, or
+    anywhere in the checkouts they belong to. ``suffixes`` applies on Windows only.
+    """
+    if os.name != "nt":
+        suffixes = ("",)
+    avoid = (os.getcwd(), os.path.abspath(os.fspath(target)))
+    return _search_path(name, suffixes, os.environ.get("PATH", ""), avoid)
+
+
+def find_git_exe(target: str | os.PathLike[str]) -> str:
+    """Resolve Git to an absolute path. A git.bat or git.cmd is never used."""
+    found = find_program("git", target)
     if found:
         return found
     if os.name == "nt":
@@ -77,7 +126,7 @@ def find_git_exe() -> str:
         ):
             if os.path.isfile(candidate):
                 return candidate
-    raise GitError("git was not found on PATH")
+    raise GitError("git was not found on PATH, not counting the current folder and the repository")
 
 
 def git_env(config: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -85,6 +134,7 @@ def git_env(config: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") or k.upper() in KEPT_GIT_VARIABLES}
     env.update(
         GIT_TERMINAL_PROMPT="0",
+        GIT_ASKPASS="",
         GCM_INTERACTIVE="never",
         GIT_OPTIONAL_LOCKS="0",
         GIT_NO_REPLACE_OBJECTS="1",
@@ -105,7 +155,7 @@ def _stop_process_tree(proc: subprocess.Popen[str]) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15, check=False
+                [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe"), "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15, check=False
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -122,6 +172,7 @@ def run_git(
     *,
     ok: Iterable[int] = (0,),
     config: Mapping[str, str] | None = None,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one read-only Git command. Raise GitError unless it exits with a code in ``ok``."""
     allowed = any(tuple(args[: len(prefix)]) == prefix for prefix in READ_ONLY_COMMANDS)
@@ -132,8 +183,8 @@ def run_git(
 
     try:
         proc = subprocess.Popen(
-            [find_git_exe(), "-C", os.fspath(repo_path), *args],
-            stdin=subprocess.DEVNULL,
+            [find_git_exe(repo_path), "-C", os.fspath(repo_path), *args],
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -144,7 +195,7 @@ def run_git(
     except (OSError, ValueError) as exc:
         raise GitError(f"could not start git: {exc}") from exc
     try:
-        out, err = proc.communicate(timeout=_timeout)
+        out, err = proc.communicate(stdin, timeout=_timeout)
     except subprocess.TimeoutExpired:
         _stop_process_tree(proc)
         raise GitError(
@@ -173,6 +224,34 @@ def filter_overrides(repo_path: str | os.PathLike[str]) -> dict[str, str]:
         elif key.endswith(".required"):
             config[key] = "false"
     return config
+
+
+def ask_remote(repo_path: str | os.PathLike[str]) -> tuple[str, dict[str, str]]:
+    """Ask ``origin`` for its default branch and its branches now. Nothing is fetched.
+
+    Raises GitError if the answer is not complete, because then nothing is confirmed.
+    """
+    def setting(key: str) -> str:
+        return run_git(repo_path, ["config", "--null", "--get", key], ok=(0, 1)).stdout
+
+    # Without this check Git would read "origin" as the name of a folder.
+    if not setting("remote.origin.url"):
+        raise GitError("no remote named origin is configured")
+    config = {"protocol.ext.allow": "never"}
+    if not any(k.upper() in ("GIT_SSH", "GIT_SSH_COMMAND") for k in os.environ) and not setting("core.sshCommand"):
+        config["core.sshCommand"] = "ssh -o BatchMode=yes"  # fail instead of asking for a password
+    args = ["ls-remote", "--symref", "--upload-pack=git-upload-pack", "origin", "HEAD", "refs/heads/*"]
+    default = ""
+    branches: dict[str, str] = {}
+    for line in run_git(repo_path, args, config=config).stdout.split("\n"):
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: refs/heads/"):
+            default = value.removeprefix("ref: refs/heads/")
+        elif name.startswith("refs/heads/"):
+            branches[name.removeprefix("refs/heads/")] = value
+    if default not in branches:
+        raise GitError("the remote does not say which branch is its default")
+    return default, branches
 
 
 def resolve_git_common_dir(repo_path: str | os.PathLike[str]) -> Path:

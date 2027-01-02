@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 from .git_ops import GitError, resolve_git_common_dir, run_git
-from .shell import git_command
+from .shell import display, git_command, is_safe_name
 
 
 @dataclass(frozen=True)
@@ -93,11 +93,7 @@ TUNING_PROFILE: tuple[TuningSetting, ...] = (
     ),
 )
 
-DEFAULT_DEFENDER_PROCESSES: tuple[str, ...] = (
-    "git.exe",
-    "git-remote-https.exe",
-    "ssh.exe",
-)
+NO_COMMAND_NOTE = "no command printed: the folder's name has characters that a shell could read differently"
 
 
 @dataclass
@@ -118,17 +114,8 @@ class RepoAuditReport:
     pack_count: int = 0
     multi_pack_index_exists: bool = False
     commands: list[str] = field(default_factory=list)
+    command_note: str = ""
     error: str | None = None
-
-
-@dataclass
-class DefenderPreview:
-    print_only: bool
-    elevated_required: bool
-    paths: list[str]
-    processes: list[str]
-    commands: list[str]
-    note: str
 
 
 def _normalize(value: str | None) -> str | None:
@@ -164,77 +151,30 @@ def audit_repo(repo_path: str | os.PathLike[str], *, include_fsmonitor: bool = T
     except (GitError, OSError) as exc:
         return RepoAuditReport(repo=repo, status="error", error=str(exc))
 
-    commands = [
-        git_command(repo, ["config", "--local", s.key, s.recommended]) for s in settings if not s.compliant
-    ]
+    changes = [["config", "--local", s.key, s.recommended] for s in settings if not s.compliant]
     if not has_graph:
-        commands.append(git_command(repo, ["commit-graph", "write", "--reachable", "--changed-paths"]))
+        changes.append(["commit-graph", "write", "--reachable", "--changed-paths"])
     if packs and not has_midx:
-        commands.append(git_command(repo, ["multi-pack-index", "write"]))
+        changes.append(["multi-pack-index", "write"])
+    printable = is_safe_name(repo)
     return RepoAuditReport(
         repo=repo,
-        status="needs_tuning" if commands else "tuned",
+        status="needs_tuning" if changes else "tuned",
         settings=settings,
         commit_graph_exists=has_graph,
         pack_count=packs,
         multi_pack_index_exists=has_midx,
-        commands=commands,
+        commands=[git_command(repo, args) for args in changes] if printable else [],
+        command_note="" if printable or not changes else NO_COMMAND_NOTE,
     )
 
 
-def _ps_single_quote(value: str) -> str:
-    """Safely wrap a string in a PowerShell single-quoted literal."""
-    return "'" + value.replace("'", "''") + "'"
-
-
-def build_defender_commands(
-    paths: Iterable[str | os.PathLike[str]],
-    *,
-    include_git_processes: bool = True,
-) -> DefenderPreview:
-    """Generate print-only Windows Defender exclusion commands.
-
-    Never executes Add-MpPreference, never requests elevation, and never alters
-    Windows Defender settings automatically.
-    """
-    unique_paths: list[str] = []
-    seen: set[str] = set()
-    for raw in paths:
-        if not raw:
-            continue
-        abs_path = os.path.normpath(os.path.abspath(os.fspath(raw)))
-        key = os.path.normcase(abs_path)
-        if key not in seen:
-            seen.add(key)
-            unique_paths.append(abs_path)
-
-    processes = list(DEFAULT_DEFENDER_PROCESSES) if include_git_processes else []
-    commands: list[str] = []
-    for path in unique_paths:
-        commands.append(f"Add-MpPreference -ExclusionPath {_ps_single_quote(path)}")
-    for proc in processes:
-        commands.append(f"Add-MpPreference -ExclusionProcess {_ps_single_quote(proc)}")
-
-    return DefenderPreview(
-        print_only=True,
-        elevated_required=True,
-        paths=unique_paths,
-        processes=processes,
-        commands=commands,
-        note=(
-            "Print-only preview. Review carefully and run only trusted local paths "
-            "in an elevated PowerShell prompt if you want to reduce Defender real-time "
-            "scan overhead on Git worktrees."
-        ),
-    )
-
-
-def format_audit_text(reports: Sequence[RepoAuditReport], defender: DefenderPreview | None = None) -> str:
+def format_audit_text(reports: Sequence[RepoAuditReport]) -> str:
     lines = ["Git settings report (nothing was changed)"]
     for rep in reports:
-        lines += ["", f"Repository: {rep.repo}"]
+        lines += ["", f"Repository: {display(rep.repo)}"]
         if rep.error:
-            lines.append(f"  Error: {rep.error}")
+            lines.append(f"  Error: {display(rep.error)}")
             continue
         matched = sum(s.compliant for s in rep.settings)
         lines.append(f"  {matched} of {len(rep.settings)} settings match")
@@ -245,7 +185,6 @@ def format_audit_text(reports: Sequence[RepoAuditReport], defender: DefenderPrev
         if rep.commands:
             lines.append("  To change them yourself:")
             lines += [f"    {cmd}" for cmd in rep.commands]
-    if defender is not None:
-        lines += ["", "Windows Defender exclusions (printed only):", f"  Note: {defender.note}"]
-        lines += [f"  {cmd}" for cmd in defender.commands]
+        if rep.command_note:
+            lines.append(f"  ({rep.command_note})")
     return "\n".join(lines)

@@ -15,9 +15,8 @@ import pytest
 from git_worktree_accel import git_ops
 from git_worktree_accel.agents import infer_agent_hint, parse_orca_active_worktrees
 from git_worktree_accel.cli import main
-from git_worktree_accel.hygiene import format_report_text
 from git_worktree_accel.shell import quote
-from git_worktree_accel.tuning import TUNING_PROFILE, build_defender_commands
+from git_worktree_accel.tuning import TUNING_PROFILE
 
 from .conftest import Repo
 
@@ -25,9 +24,8 @@ SOURCE = Path(git_ops.__file__).resolve().parents[1]
 
 
 def find_shells() -> dict[str, str]:
-    """Shells the printed commands are meant for. Off Windows the quoting is for POSIX shells."""
     if os.name != "nt":
-        return {name: path for name in ("bash", "sh") if (path := shutil.which(name))}
+        return {name: path for name in ("bash", "sh", "pwsh") if (path := shutil.which(name))}
     found = {name: path for name in ("pwsh", "powershell.exe") if (path := shutil.which(name))}
     # Plain "bash" can be the WSL launcher in System32, so take the one that ships with Git.
     exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
@@ -104,7 +102,7 @@ def test_only_the_first_ten_paths_are_listed(repo: Repo, capsys) -> None:
 @pytest.mark.parametrize("shell", SHELLS)
 def test_printed_commands_paste_and_work(repo: Repo, shell: str) -> None:
     """Run what the report prints for a path with spaces. Git removes exactly that entry."""
-    wt = repo.add("with-space", path=repo.root / "my work (1) & more")
+    wt = repo.add("with-space", path=repo.root / "my work v1.2_b-c")
     entry = repo.entry("with-space")
     assert entry.safe
     for command in entry.commands:
@@ -115,23 +113,24 @@ def test_printed_commands_paste_and_work(repo: Repo, shell: str) -> None:
     assert repo.git("branch", "--list", "with-space") == ""
 
 
-NAMES = ["plain", "two words", "it's", "a$HOME", "a`b", "$(echo x)", "a;b", "a&b", "a,b", "@x", "%PATH%", "x!y", "{a}", "#1"]
-
-
 @pytest.mark.parametrize("shell", SHELLS)
 def test_quoted_names_reach_git_unchanged(shell: str) -> None:
-    windows = os.name == "nt"
-    for name in NAMES + ([] if windows else ['a"b', "it's $HOME"]):
+    for name in ["plain", "two words", "a.b_c-d/e:f", " lead", "C:/x y/z", "trail "]:
         proc = run_in_shell(shell, f"git rev-parse --sq-quote {quote(name)}")
-        expected = subprocess.run(
-            ["git", "rev-parse", "--sq-quote", name], capture_output=True, text=True, check=True
-        ).stdout
-        assert proc.stdout == expected, (shell, name, proc.stderr)
+        assert proc.stdout == f" '{name}'\n", (shell, name, proc.stderr)
 
 
-def test_windows_quoting_handles_typographic_quotes() -> None:
-    assert quote("a\u201cb", windows=True) == "'a\u201cb'"
-    assert quote("a\u2019b$c", windows=True) == "'a\u2019\u2019b$c'"
+@pytest.mark.parametrize("name", ["it's", 'a"b', "a$b", "a`b", "a\u2019b", "a;b", "a\nb"])
+def test_quote_refuses_what_it_cannot_quote_for_every_shell(name: str) -> None:
+    with pytest.raises(ValueError, match="no command can be printed"):
+        quote(name)
+
+
+def test_audit_prints_no_command_for_an_unsafe_folder_name(tmp_path: Path, capsys) -> None:
+    repo = Repo(tmp_path, "a\u2019; echo PWNED; \u2018b")
+    assert main(["audit", str(repo.path)]) == 0
+    text = capsys.readouterr().out
+    assert "no command printed" in text and "git -C" not in text
 
 
 # --- names outside ASCII ---------------------------------------------------------
@@ -148,23 +147,14 @@ def test_non_ascii_paths_print_on_any_console(repo: Repo, encoding: str) -> None
         proc = run_cli(command, str(repo.path), PYTHONIOENCODING=encoding, PYTHONUTF8="0")
         assert proc.returncode == 0, proc.stderr
         assert b"Traceback" not in proc.stderr
-    proc = run_cli("doctor", str(wt), "--defender-commands", PYTHONIOENCODING=encoding)
-    assert b"Traceback" not in proc.stderr
 
 
-def test_a_command_that_cannot_be_shown_is_replaced_by_a_note(repo: Repo) -> None:
+def test_report_says_when_no_command_is_printed(repo: Repo, capsys) -> None:
     repo.add("odd", path=repo.root / ODD)
-    report = repo.report()
-    narrow = format_report_text([report], encoding="cp1252")
-    assert "cannot show the command" in narrow and " worktree remove " not in narrow
-    assert f'worktree remove "{report.entries[0].path}"' in format_report_text([report]).replace("'", '"')
-
-
-@pytest.mark.parametrize("shell", [s for s in SHELLS if s in ("bash", "pwsh")])
-def test_non_ascii_command_works_when_pasted(repo: Repo, shell: str) -> None:
-    wt = repo.add("odd", path=repo.root / ODD)
-    assert run_in_shell(shell, repo.entry("odd").commands[0]).returncode == 0
-    assert not wt.exists()
+    main(["doctor", str(repo.path)])
+    text = capsys.readouterr().out
+    assert "SAFE worktree" in text and "no command printed" in text and "remove it by hand" in text
+    assert "to remove it:" not in text
 
 
 # --- errors ------------------------------------------------------------------------
@@ -222,13 +212,6 @@ def test_audit_prints_commands_that_make_the_settings_match(repo: Repo, capsys) 
     repo.git("fsmonitor--daemon", "stop", check=False)
 
 
-def test_defender_commands_are_quoted(tmp_path: Path) -> None:
-    preview = build_defender_commands([tmp_path / "dev's-repo"])
-    assert preview.print_only is True
-    assert "dev''s-repo'" in preview.commands[0]
-    assert "Add-MpPreference -ExclusionProcess 'git.exe'" in preview.commands
-
-
 # --- agents ---------------------------------------------------------------------
 
 
@@ -260,3 +243,18 @@ def test_root_finds_main_checkouts_only(repo: Repo, capsys) -> None:
     repo.add("linked")
     assert main(["doctor", "--root", str(repo.root), "--json"]) == 0
     assert [Path(r["path"]) for r in json.loads(capsys.readouterr().out)["repos"]] == [repo.path]
+
+
+def test_root_without_a_repository_is_an_error(tmp_path: Path, capsys) -> None:
+    assert main(["doctor", "--root", str(tmp_path)]) == 1
+    assert "no repository was found" in capsys.readouterr().err
+
+
+def test_report_says_whether_the_remote_confirmed(repo: Repo, capsys) -> None:
+    repo.add("done")
+    main(["doctor", str(repo.path)])
+    assert "Compared with: origin/main, confirmed with the remote just now" in capsys.readouterr().out
+    repo.git("remote", "set-url", "origin", str(repo.root / "nowhere.git"))
+    assert main(["doctor", str(repo.path)]) == 0
+    text = capsys.readouterr().out
+    assert "Could not confirm with the remote: " in text and "Safe to remove: 0 of 1" in text

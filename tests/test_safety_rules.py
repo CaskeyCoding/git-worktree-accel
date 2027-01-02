@@ -15,6 +15,7 @@ import pytest
 
 from git_worktree_accel import hygiene
 from git_worktree_accel.git_ops import GitError
+from git_worktree_accel.shell import is_safe_name
 
 from .conftest import Repo
 
@@ -43,6 +44,13 @@ def test_merged_clean_worktree_is_safe(repo: Repo) -> None:
     assert len(entry.commands) == 2
     assert " worktree remove " in entry.commands[0]
     assert entry.commands[1].endswith(" branch -d done")
+
+
+def test_a_new_clean_worktree_carries_a_caution(repo: Repo) -> None:
+    repo.add("new")
+    entry = repo.entry("new")
+    assert entry.safe
+    assert "check that no agent is using it" in entry.reason and "just started" in entry.reason
 
 
 @pytest.mark.parametrize("commits", [1, 3])
@@ -176,6 +184,33 @@ def test_changed_staged_or_untracked_files_are_kept(repo: Repo, change) -> None:
     assert codes(repo.entry("dirty")) == {"changes"}
 
 
+def test_staged_submodule_removal_is_kept(repo: Repo) -> None:
+    """The submodule was never initialised here, and after the removal the index has no trace of it."""
+    _add_submodule(repo, repo.add("with-sub"))
+    wt = repo.root / "plain"
+    repo.git("worktree", "add", "-q", "-b", "plain", str(wt), "origin/main")
+    repo.git("rm", "-q", "--cached", "lib", cwd=wt)
+    entry = repo.entry("plain")
+    assert codes(entry) == {"changes"}
+    assert entry.blockers[0].paths == ["lib"]
+
+
+def test_staged_changes_that_the_folder_hides_are_kept(repo: Repo) -> None:
+    repo.git("config", "diff.ignoreSubmodules", "all")
+    wt = repo.add("pointer")
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{repo.git('rev-parse', 'main')},sub", cwd=wt)
+    repo.git("config", "core.fileMode", "false")
+    repo.git("update-index", "--chmod=+x", "app.txt", cwd=wt)
+    entry = repo.entry("pointer")
+    assert_kept(entry, "changes")
+    assert entry.blockers[0].paths == ["app.txt", "sub"]
+
+
+def test_split_index_is_kept_without_reading_it(repo: Repo) -> None:
+    repo.git("update-index", "--split-index", cwd=repo.add("split"))
+    assert codes(repo.entry("split")) == {"split-index"}
+
+
 def test_ignored_files_are_kept_and_listed(repo: Repo) -> None:
     wt = repo.add("has-env")
     (wt / ".env").write_text("TOKEN=demo\n", encoding="utf-8")
@@ -192,32 +227,38 @@ def test_edits_hidden_from_git_status_are_kept(repo: Repo, flag: str) -> None:
     assert codes(repo.entry("hidden")) == {"hidden-edits"}
 
 
-@pytest.mark.parametrize("branch", ["feature", "team/feature"])
-def test_stash_made_on_the_branch_is_kept(repo: Repo, branch: str) -> None:
-    wt = repo.root / "stashed"
-    repo.git("worktree", "add", "-q", "-b", branch, str(wt), "main")
-    repo.git("branch", "unrelated")
-    _modify(repo, wt)
-    repo.git("stash", "push", "-q", "-m", "later", cwd=wt)
-    assert codes(repo.entry("stashed")) == {"stash"}
-    assert repo.entry("unrelated").safe
+def _rename(repo: Repo, wt: Path) -> None:
+    repo.git("branch", "-m", "stashed", "renamed")
 
 
-def test_stash_that_names_no_branch_keeps_every_entry(repo: Repo) -> None:
-    wt = repo.add("detached", detach=True)
+def _switch(repo: Repo, wt: Path) -> None:
+    repo.git("switch", "-q", "-c", "elsewhere", cwd=wt)
+
+
+def _lose_the_log(repo: Repo, wt: Path) -> None:
+    (repo.path / ".git" / "logs" / "refs" / "stash").unlink()
+
+
+def _name_another_branch(repo: Repo, wt: Path) -> None:
+    sha = repo.git("rev-parse", "stash")
+    repo.git("stash", "drop", "-q")
+    repo.git("stash", "store", "-m", "On main: custom", sha)
+
+
+@pytest.mark.parametrize("then", [None, _rename, _switch, _lose_the_log, _name_another_branch])
+def test_any_stash_keeps_every_entry(repo: Repo, then) -> None:
+    """Git does not record which worktree made a stash, so ownership is never guessed."""
+    wt = repo.add("stashed")
     repo.git("branch", "other")
     _modify(repo, wt)
     repo.git("stash", "-q", cwd=wt)
-    assert codes(repo.entry("detached")) == {"stash"}
-    assert codes(repo.entry("other")) == {"stash"}
-
-
-def test_branch_with_a_stash_but_no_worktree_is_kept(repo: Repo) -> None:
-    repo.git("checkout", "-q", "-b", "parked")
-    _modify(repo, repo.path)
-    repo.git("stash", "-q")
-    repo.git("checkout", "-q", "main")
-    assert codes(repo.entry("parked")) == {"stash"}
+    if then:
+        then(repo, wt)
+    entries = repo.report().entries
+    assert len(entries) >= 2
+    for entry in entries:
+        assert codes(entry) == {"stash"}
+        assert "1 stash(es), and Git does not record which worktree" in entry.reason
 
 
 @pytest.mark.parametrize("name", ["MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash"])
@@ -277,12 +318,44 @@ def test_branch_that_a_rebase_will_return_to_is_kept(repo: Repo) -> None:
     assert [(e.branch, codes(e)) for e in branches] == [("rebasing", {"in-progress"})]
 
 
+def test_branch_under_bisect_is_kept(repo: Repo) -> None:
+    """During a bisect the worktree is detached, so its branch is listed alone."""
+    for idx in range(4):
+        repo.commit(repo.path, f"{idx}.txt")
+    repo.git("push", "-q")
+    wt = repo.add("hunted")
+    repo.git("bisect", "start", "HEAD", "HEAD~3", cwd=wt)
+    branches = [e for e in repo.report().entries if e.kind == "branch"]
+    assert [(e.branch, codes(e)) for e in branches] == [("hunted", {"in-progress"})]
+
+
+def test_lower_branch_of_a_stacked_rebase_is_kept(repo: Repo, monkeypatch) -> None:
+    wt = repo.add("low")
+    repo.commit(wt, "low.txt")
+    repo.git("switch", "-q", "-c", "top", cwd=wt)
+    repo.commit(wt, "top.txt")
+    repo.git("merge", "-q", "--ff-only", "top")
+    repo.git("push", "-q")
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", "sed -i.bak '1i\\\nbreak\n'")
+    repo.git("rebase", "-q", "-i", "--update-refs", "HEAD~2", cwd=wt)
+    branches = {e.branch: codes(e) for e in repo.report().entries if e.kind == "branch"}
+    assert branches == {"low": {"in-progress"}, "top": {"in-progress"}}
+
+
+def test_unfinished_notes_merge_is_kept(repo: Repo) -> None:
+    wt = repo.add("noting")
+    repo.git("notes", "add", "-m", "a")
+    repo.git("notes", "--ref", "other", "add", "-m", "b")
+    repo.git("notes", "merge", "other", cwd=wt, check=False)
+    assert codes(repo.entry("noting")) == {"in-progress"}
+
+
 def test_refs_that_exist_only_in_the_worktree_are_kept(repo: Repo) -> None:
     wt = repo.add("private")
     sha = repo.commit(wt)
     repo.git("update-ref", "refs/worktree/keep", sha, cwd=wt)
     repo.git("reset", "-q", "--hard", "main", cwd=wt)
-    assert codes(repo.entry("private")) == {"private-refs"}
+    assert codes(repo.entry("private")) == {"private-refs", "lost-commits"}
 
 
 # --- rule 3d: detached commits ------------------------------------------------
@@ -320,6 +393,154 @@ def test_deleted_folder_with_the_only_copy_of_a_commit_is_kept(repo: Repo) -> No
     entry = repo.entry("loose")
     assert {"moved-or-missing", "unsaved-commit"} <= codes(entry)
     assert sha in entry.commands[0]
+
+
+# --- commits that only a log remembers -----------------------------------------
+
+
+def _switch_away(repo: Repo, wt: Path) -> str:
+    repo.git("switch", "-q", "--detach", cwd=wt)
+    sha = repo.commit(wt, "lost.txt")
+    repo.git("switch", "-q", "feat", cwd=wt)
+    return sha
+
+
+def _reset(repo: Repo, wt: Path) -> str:
+    sha = repo.commit(wt, "lost.txt")
+    repo.git("reset", "-q", "--hard", "origin/main", cwd=wt)
+    return sha
+
+
+def _amend(repo: Repo, wt: Path) -> str:
+    sha = repo.commit(wt, "lost.txt")
+    repo.git("commit", "-q", "--amend", "-m", "amended", cwd=wt)
+    repo.git("merge", "-q", "--ff-only", "feat")
+    repo.git("push", "-q")
+    return sha
+
+
+def _fetch_elsewhere(repo: Repo, wt: Path) -> str:
+    other = Repo(repo.root, "other")
+    sha = other.commit(other.path, "theirs.txt")
+    repo.git("fetch", "-q", str(other.path), "HEAD", cwd=wt)
+    return sha
+
+
+@pytest.mark.parametrize("lose", [_switch_away, _reset, _amend, _fetch_elsewhere])
+def test_commit_that_only_the_worktree_log_holds_is_kept(repo: Repo, lose) -> None:
+    sha = lose(repo, repo.add("feat"))
+    entry = repo.entry("feat")
+    assert codes(entry) == {"lost-commits"}
+    assert sha in entry.blockers[0].paths
+    assert sha in entry.commands[0]
+
+
+def test_commit_that_only_the_branch_log_holds_is_kept(repo: Repo) -> None:
+    wt = repo.add("work")
+    sha = repo.commit(wt, "lost.txt")
+    repo.git("branch", "moved", "work")
+    repo.git("branch", "-f", "moved", "main")
+    repo.git("worktree", "remove", str(wt))
+    repo.git("branch", "-D", "work")
+    entry = repo.entry("moved")
+    assert codes(entry) == {"lost-commits"}
+    assert entry.blockers[0].paths == [sha]
+
+
+def test_earlier_commit_on_another_branch_is_not_lost(repo: Repo) -> None:
+    wt = repo.add("feat")
+    repo.git("branch", "saved", repo.commit(wt))
+    repo.git("reset", "-q", "--hard", "origin/main", cwd=wt)
+    assert repo.entry("feat").safe
+
+
+def test_printed_commands_lose_no_commit(repo: Repo) -> None:
+    """Run every command printed under SAFE, then ask Git which commits became unreachable."""
+    for name in ("merged", "squashed", "reset"):
+        repo.commit(repo.add(name), f"{name}.txt")
+    repo.git("reset", "-q", "--hard", "main", cwd=repo.root / "reset")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "merged")
+    repo.git("merge", "-q", "--squash", "squashed")
+    repo.git("commit", "-q", "-m", "squash")
+    repo.git("push", "-q")
+    before = repo.git("fsck", "--unreachable", "--no-reflogs")
+    entries = repo.report().entries
+    assert {e.branch: e.safe for e in entries} == {"merged": True, "squashed": True, "reset": False}
+    for entry in entries:
+        if entry.safe:
+            repo.git("worktree", "remove", entry.path)
+            if entry.merged_as == "ancestor":
+                repo.git("branch", "-d", entry.branch)
+    assert repo.git("fsck", "--unreachable", "--no-reflogs") == before
+
+
+# --- the remote must confirm ------------------------------------------------------
+
+
+def _offline(repo: Repo) -> None:
+    repo.git("remote", "set-url", "origin", str(repo.root / "nowhere.git"))
+
+
+def _unconfigured(repo: Repo) -> None:
+    repo.git("config", "--remove-section", "remote.origin")
+
+
+def _main_moved_on(repo: Repo) -> None:
+    tree = repo.git("rev-parse", "main^{tree}")
+    new = repo.git("commit-tree", "-p", "main", "-m", "someone else", tree)
+    repo.git("push", "-q", str(repo.origin), f"{new}:refs/heads/main")
+
+
+def _main_rewound(repo: Repo) -> None:
+    repo.git("push", "-q", "--force", str(repo.origin), "main~1:refs/heads/main")
+
+
+def _default_renamed(repo: Repo) -> None:
+    repo.git("push", "-q", str(repo.origin), "main~1:refs/heads/trunk")
+    repo.git("symbolic-ref", "HEAD", "refs/heads/trunk", cwd=repo.origin)
+    repo.git("update-ref", "-d", "refs/heads/main", cwd=repo.origin)
+
+
+def _no_default(repo: Repo) -> None:
+    repo.git("symbolic-ref", "HEAD", "refs/heads/missing", cwd=repo.origin)
+
+
+@pytest.mark.parametrize(
+    "change", [_offline, _unconfigured, _main_moved_on, _main_rewound, _default_renamed, _no_default]
+)
+def test_nothing_is_safe_unless_the_remote_confirms_it(repo: Repo, change) -> None:
+    wt = repo.add("feat")
+    repo.commit(wt)
+    repo.git("branch", "other")
+    repo.git("merge", "-q", "--ff-only", "feat")
+    repo.git("push", "-q")
+    assert repo.entry("feat").safe and repo.entry("other").safe
+    change(repo)
+    for name in ("feat", "other"):
+        entry = repo.entry(name)
+        assert_kept(entry, "unconfirmed-remote")
+        assert "could not confirm with the remote" in entry.reason
+
+
+def test_a_folder_named_origin_is_not_taken_for_the_remote(repo: Repo) -> None:
+    repo.add("feat")
+    _unconfigured(repo)
+    repo.git("clone", "-q", "--bare", str(repo.origin), "origin")
+    assert_kept(repo.entry("feat"), "unconfirmed-remote")
+
+
+def test_detached_commits_on_a_branch_the_remote_deleted_are_kept(repo: Repo) -> None:
+    wt = repo.add("feat")
+    repo.commit(wt, text="draft\n")
+    repo.commit(wt, text="final\n")
+    repo.git("push", "-q", "origin", "feat")
+    repo.git("switch", "-q", "--detach", cwd=wt)
+    repo.git("branch", "-q", "-D", "feat")
+    repo.commit(repo.path, text="final\n")
+    repo.git("push", "-q")
+    assert repo.entry("feat").safe
+    repo.git("update-ref", "-d", "refs/heads/feat", cwd=repo.origin)
+    assert codes(repo.entry("feat")) == {"unsaved-commit", "lost-commits"}
 
 
 # --- rule 3e: unconfirmed merges ----------------------------------------------
@@ -370,8 +591,7 @@ def test_squash_merged_branch_without_a_worktree_is_kept(repo: Repo) -> None:
 def test_nothing_is_safe_without_an_origin_default_branch(repo: Repo) -> None:
     repo.add("local")
     repo.git("remote", "remove", "origin")
-    assert codes(repo.entry("local")) == {"not-merged"}
-    assert repo.entry("local", allow_local_base=True).safe
+    assert codes(repo.entry("local")) == {"unconfirmed-remote", "not-merged"}
 
 
 def test_branch_or_tag_named_like_the_remote_branch_is_not_trusted(repo: Repo) -> None:
@@ -414,10 +634,9 @@ def test_reftable_repository_is_kept(repo: Repo) -> None:
     repo.git("refs", "migrate", "--ref-format=reftable", check=False)
     if repo.git("rev-parse", "--show-ref-format") != "reftable":
         table = Path(repo.root / "table")
-        repo.git("init", "-q", "--ref-format=reftable", str(table), cwd=repo.root)
-        repo.git("commit", "-q", "--allow-empty", "-m", "x", cwd=table)
+        repo.git("clone", "-q", "--ref-format=reftable", str(repo.origin), str(table), cwd=repo.root)
         repo.git("worktree", "add", "-q", "-b", "plain", str(repo.root / "table-wt"), cwd=table)
-        entry = hygiene.inspect_repo(table, allow_local_base=True).entries[0]
+        entry = hygiene.inspect_repo(table).entries[0]
     else:
         entry = repo.entry("plain")
     assert_kept(entry, "unknown")
@@ -549,9 +768,49 @@ def test_junction_is_kept(repo: Repo, has_file: bool) -> None:
         os.rmdir(link)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows does not allow this name")
-def test_name_that_cannot_be_printed_is_kept(repo: Repo) -> None:
-    repo.git("worktree", "add", "-q", "-b", "odd", str(repo.root / "a\nb"), "main")
-    entry = repo.entry("odd")
-    assert codes(entry) == {"unprintable-name"}
+# --- names that could paste wrongly ----------------------------------------------
+
+UNSAFE = [
+    "it's$x", "a\u2018b", "a\u2019b", "a\u201cb", "a`b", "$(x)", "a;b", "a&b", "x!y", "%PATH%", "#1", "{a}", "@x",
+    "caf\u00e9", "a\u2028b",
+]  # fmt: skip
+UNSAFE_FOLDERS = UNSAFE + ["-lead"] + ([] if os.name == "nt" else ['a"b', "a\nb", "a*b"])
+
+
+def assert_no_command(entry) -> None:
     assert entry.commands == []
+    assert "no command printed" in entry.command_note and "by hand" in entry.command_note
+
+
+@pytest.mark.parametrize("name", UNSAFE_FOLDERS, ids=ascii)
+def test_no_command_is_printed_for_an_unsafe_folder_name(repo: Repo, name: str) -> None:
+    wt = repo.root / name
+    repo.git("worktree", "add", "-q", "-b", "odd", str(wt), "main")
+    entry = repo.entry("odd")
+    assert entry.safe
+    assert_no_command(entry)
+    (wt / "notes.txt").write_text("x\n", encoding="utf-8")
+    entry = repo.entry("odd")
+    assert codes(entry) == {"changes"}
+    assert_no_command(entry)
+
+
+@pytest.mark.parametrize("name", [*UNSAFE, "-x", "-D", "--force", "team/-x"], ids=ascii)
+def test_no_command_is_printed_for_an_unsafe_branch_name(repo: Repo, name: str) -> None:
+    repo.git("update-ref", f"refs/heads/{name}", "main")
+    repo.git("branch", "plain")
+    assert_no_command(repo.entry(name))
+    assert repo.entry("plain").commands  # other entries are not affected
+
+
+def test_no_command_is_printed_in_a_repository_with_an_unsafe_name(tmp_path: Path) -> None:
+    repo = Repo(tmp_path, "it's$x")
+    repo.add("plain")
+    repo.git("branch", "alone")
+    for entry in repo.report().entries:
+        assert_no_command(entry)
+
+
+@pytest.mark.parametrize("name", ['a"b', "a\nb", "a\tb", "a*b", "a|b", "a<b", "a~b", "a^b", "", "-x", "a/-x", "a\\-x"])
+def test_unsafe_names_are_recognized(name: str) -> None:
+    assert not is_safe_name(name)

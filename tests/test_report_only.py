@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -68,6 +69,7 @@ def busy_repo(repo: Repo, monkeypatch) -> Repo:
     repo.git("branch", "merged-branch")
     repo.add("moved").rename(repo.root / "moved-away")
     repo.git("worktree", "lock", str(repo.add("locked")))
+    repo.git("update-index", "--split-index", cwd=repo.add("split"))
 
     marker = (repo.root / "filter-ran").as_posix()
     repo.git("config", "filter.spy.clean", f"touch '{marker}'; cat")
@@ -84,6 +86,8 @@ def busy_repo(repo: Repo, monkeypatch) -> Repo:
         os.utime(folder / "app.txt", (later, later))
     for gitdir in (repo.path / ".git" / "worktrees").glob("*/gitdir"):
         os.utime(gitdir, (later - 9e5, later - 9e5))
+    for path in (repo.path / ".git").rglob("sharedindex.*"):
+        os.utime(path, (later - 9e5, later - 9e5))
     monkeypatch.setattr(cli, "load_orca_active_paths", lambda: ({}, "available (0 active path(s))"))
     return repo
 
@@ -168,6 +172,9 @@ def test_shortened_removed_flag_is_refused(repo: Repo) -> None:
         ["merge-tree", "--write-tree", "a", "b"],
         ["symbolic-ref", "HEAD", "refs/heads/x"],
         ["log", "--output=x"],
+        ["fetch"],
+        ["ls-remote", "origin"],
+        ["diff-index", "HEAD"],
     ],
     ids=" ".join,
 )
@@ -221,3 +228,64 @@ def test_inherited_git_variables_do_not_change_the_repository(repo: Repo, comman
     )
     assert subprocess.run(run, env=env, capture_output=True, text=True, check=True).stdout == clean
     assert "other-wt" not in clean
+
+
+# --- programs found in the folder being checked -----------------------------------
+
+
+def _plant(folder: Path) -> Path:
+    """Put fake programs in a folder. Each leaves a mark if it runs."""
+    mark = folder.parent / "planted-ran"
+    if os.name == "nt":
+        for name in ("git", "orca", "sh", "ssh", "taskkill", "git-upload-pack"):
+            shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", folder / f"{name}.exe")
+            for suffix in ("bat", "cmd"):
+                (folder / f"{name}.{suffix}").write_text(f'@echo x>"{mark}"\n@exit /b 1\n', encoding="utf-8")
+    else:
+        for name in ("git", "orca", "sh", "ssh", "git-upload-pack"):
+            (folder / name).write_text(f"#!/bin/sh\ntouch '{mark}'\nexit 1\n", encoding="utf-8")
+            (folder / name).chmod(0o755)
+    return mark
+
+
+@pytest.mark.parametrize("where", ["current folder", "relative PATH", "target on PATH", "subfolder"])
+def test_a_planted_git_is_never_run(repo: Repo, where: str) -> None:
+    (repo.path / "sub").mkdir()
+    mark = _plant(repo.path)
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODEFAULTCURRENTDIRECTORYINEXEPATH", "ORCA_CLI_COMMAND")}
+    env["PYTHONPATH"] = str(SOURCE.parent)
+    cwd, target = repo.path, "."
+    if where == "relative PATH":
+        env["PATH"] = os.pathsep.join(["", ".", env["PATH"]])
+    elif where == "target on PATH":
+        cwd, target = repo.root, str(repo.path)
+        env["PATH"] = str(repo.path) + os.pathsep + env["PATH"]
+    elif where == "subfolder":
+        cwd = repo.path / "sub"
+        env["PATH"] = str(repo.path) + os.pathsep + env["PATH"]
+    for command in (["doctor", target, "--check-orca"], ["audit", target]):
+        proc = subprocess.run(
+            [sys.executable, "-m", "git_worktree_accel", *command, "--json"], cwd=cwd, env=env, capture_output=True, text=True
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert '"error": null' in proc.stdout or '"errors": []' in proc.stdout
+    assert not mark.exists()
+
+
+def test_git_is_an_absolute_path_outside_the_checkout(repo: Repo, monkeypatch) -> None:
+    _plant(repo.path)
+    monkeypatch.chdir(repo.path)
+    found = Path(git_ops.find_git_exe("."))
+    assert found.is_absolute() and repo.path not in found.parents
+    monkeypatch.setenv("PATH", str(repo.path))
+    monkeypatch.setattr(git_ops.os.path, "isfile", lambda path: Path(path).parent == repo.path)
+    with pytest.raises(git_ops.GitError, match="not counting the current folder"):
+        git_ops.find_git_exe(".")
+
+
+def test_a_planted_taskkill_is_never_run(repo: Repo, monkeypatch) -> None:
+    started = []
+    monkeypatch.setattr(git_ops.subprocess, "run", lambda cmd, **kw: started.append(cmd[0]))
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE, text=True)
+    git_ops._stop_process_tree(proc)
+    assert all(os.path.isabs(cmd) for cmd in started) and len(started) == (os.name == "nt")

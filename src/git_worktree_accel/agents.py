@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 
-from .git_ops import norm_path
+from .git_ops import find_program, norm_path
 
 ACTIVE_ORCA_AGENT_STATES = frozenset({
     "working",
@@ -95,7 +94,10 @@ def parse_orca_active_worktrees(payload: dict) -> dict[str, str]:
 def load_orca_active_paths(timeout: float = 20.0) -> tuple[dict[str, str], str]:
     """Optionally query ``orca worktree ps --json`` (read-only) for live sessions."""
     env_orca = os.environ.get("ORCA_CLI_COMMAND")
-    orca_exe = env_orca if env_orca and os.path.isfile(env_orca) else shutil.which("orca")
+    if env_orca and os.path.isabs(env_orca) and os.path.isfile(env_orca):
+        orca_exe: str | None = env_orca
+    else:
+        orca_exe = find_program("orca", os.getcwd(), (".exe", ".cmd", ".bat"))
     if not orca_exe:
         return {}, "unavailable (orca CLI not on PATH)"
     try:

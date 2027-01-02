@@ -13,15 +13,18 @@ from . import __version__
 from .agents import load_orca_active_paths
 from .git_ops import DEFAULT_TIMEOUT, GitError, discover_repos, set_git_timeout
 from .hygiene import DEFAULT_STALE_DAYS, DEFAULT_WORKERS, format_report_text, inspect_repo
-from .tuning import audit_repo, build_defender_commands, format_audit_text
+from .tuning import audit_repo, format_audit_text
 
 REPORT_ONLY_SINCE = "0.2.0"
 REMOVED_COMMANDS = ("apply", "bench")
 REMOVED_FLAGS = (
+    "--allow-local-base",
     "--apply",
+    "--defender-commands",
     "--dry-run",
     "--force",
     "--include-ignored",
+    "--no-process-exclusions",
     "--prune-unreachable",
     "--remove-merged",
     "--skip-commit-graph",
@@ -44,6 +47,8 @@ def _targets(args: argparse.Namespace) -> list[str]:
     paths = [os.path.abspath(os.path.expanduser(p)) for p in args.paths]
     if args.root:
         paths += discover_repos(args.root)
+        if not paths:
+            raise GitError("no repository was found in the --root folder")
     elif not paths:
         paths = [os.getcwd()]
     return list(dict.fromkeys(paths))
@@ -65,7 +70,6 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             active_paths=active,
             active_error=active_error,
             stale_days=args.stale_days,
-            allow_local_base=args.allow_local_base,
             workers=args.workers,
         )
         for path in _targets(args)
@@ -77,25 +81,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "repos": [asdict(r) for r in reports],
         })
     else:
-        print(format_report_text(reports, verbose=args.verbose, encoding=sys.stdout.encoding or "utf-8"))
+        print(format_report_text(reports, verbose=args.verbose))
     return 1 if any(r.errors for r in reports) else 0
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
     targets = _targets(args)
     reports = [audit_repo(path, include_fsmonitor=not args.no_fsmonitor) for path in targets]
-    defender = None
-    if args.defender_commands:
-        defender = build_defender_commands(targets, include_git_processes=not args.no_process_exclusions)
     if args.json:
         _print_json({
             "schema": "git-worktree-accel.audit.v2",
             "report_only": True,
             "repos": [asdict(r) for r in reports],
-            "defender_preview": asdict(defender) if defender else None,
         })
     else:
-        print(format_audit_text(reports, defender=defender))
+        print(format_audit_text(reports))
     return 1 if any(r.error for r in reports) else 0
 
 
@@ -136,11 +136,6 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         cmd = sub.add_parser(name, help=text, description=text, parents=[common], allow_abbrev=False)
         cmd.add_argument(
-            "--allow-local-base",
-            action="store_true",
-            help="Compare with local main or master if origin has no default branch.",
-        )
-        cmd.add_argument(
             "--check-orca",
             action="store_true",
             help="Keep worktrees that are open in Orca. If Orca cannot be asked, no worktree is called safe.",
@@ -160,12 +155,6 @@ def build_parser() -> argparse.ArgumentParser:
     text = "Report Git settings that affect speed on Windows, with the commands to change them."
     audit = sub.add_parser("audit", help=text, description=text, parents=[common], allow_abbrev=False)
     audit.add_argument("--no-fsmonitor", action="store_true", help="Leave out core.fsmonitor.")
-    audit.add_argument(
-        "--defender-commands", action="store_true", help="Also print Windows Defender exclusion commands."
-    )
-    audit.add_argument(
-        "--no-process-exclusions", action="store_true", help="Leave git.exe and ssh.exe out of those commands."
-    )
     audit.set_defaults(func=_cmd_audit)
     return parser
 

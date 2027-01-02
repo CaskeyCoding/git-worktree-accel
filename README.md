@@ -5,7 +5,7 @@
 
 If you run several coding agents (Claude Code, Codex, Cursor, Orca) in parallel Git worktrees, they leave worktrees behind, and it is hard to tell which ones still hold work. `git-worktree-accel` tells you which are safe to remove, why, and the exact Git commands to run.
 
-**It is report-only.** It never deletes, moves or changes anything in a repository, and it has no option that does. You run the commands yourself.
+**It is report-only.** It never deletes, moves or changes anything in a repository, and it has no option that does. You run the commands yourself. It does contact `origin`, with `git ls-remote`, to check that what it says about merges is current. It does not fetch.
 
 ```console
 $ git-worktree-accel doctor .
@@ -13,19 +13,19 @@ Git worktree report (nothing was changed; this tool never runs the commands it p
 
 Repository: C:\demo\shop
   Main checkout: main, up to date, 0 changed file(s)
-  Compared with: origin/main, as of the last fetch
-  Safe to remove: 2 of 5
+  Compared with: origin/main, confirmed with the remote just now
+  Safe to remove: 2 of 6
 
   SAFE worktree C:/demo/claude/fix-login (claude-code)
     branch: claude/fix-login
-    why: merged into origin/main, and nothing in the folder is unsaved
+    why: merged into origin/main; no changed, staged, untracked or ignored files found; check that no agent is using it, because one that has just started there looks the same
     to remove it:
       git -C C:/demo/shop worktree remove C:/demo/claude/fix-login
       git -C C:/demo/shop branch -d claude/fix-login
 
   SAFE worktree C:/demo/codex/add-search (codex)
     branch: codex/add-search
-    why: squash-merged: every changed file is on origin/main, and nothing in the folder is unsaved (the branch is kept, because git branch -d would refuse it)
+    why: squash-merged: every changed file is on origin/main; no changed, staged, untracked or ignored files found (the branch is kept, because git branch -d would refuse it); check that no agent is using it, because one that has just started there looks the same
     to remove it:
       git -C C:/demo/shop worktree remove C:/demo/codex/add-search
 
@@ -36,13 +36,21 @@ Repository: C:\demo\shop
       git -C C:/demo/claude/new-api status --ignored
       git -C C:/demo/shop log --oneline refs/remotes/origin/main..refs/heads/claude/new-api
 
+  KEEP worktree C:/demo/claude/retry (claude-code)
+    branch: claude/retry
+    why: 1 earlier commit(s) are on no local branch or confirmed remote branch, only in its history
+      cd3d579a7e5f6780ea086f58a1b1fa07178995f7
+    to look closer or save work:
+      git -C C:/demo/shop log --oneline --no-walk cd3d579a7e5f6780ea086f58a1b1fa07178995f7
+      git -C C:/demo/claude/retry status --ignored
+
   KEEP worktree C:/demo/codex/spike
-    why: commit 197b97cf070f8d38186c6b70142137eaae1314a0 is not on any branch or remote branch
+    why: commit 9e4e93c0496712982232fb52912de3ac621903d4 is not on any local branch or confirmed remote branch
     why: not confirmed as merged into origin/main
     to look closer or save work:
-      git -C C:/demo/shop branch rescue-197b97cf070f 197b97cf070f8d38186c6b70142137eaae1314a0
+      git -C C:/demo/shop branch rescue-9e4e93c04967 9e4e93c0496712982232fb52912de3ac621903d4
       git -C C:/demo/codex/spike status --ignored
-      git -C C:/demo/shop log --oneline refs/remotes/origin/main..197b97cf070f8d38186c6b70142137eaae1314a0
+      git -C C:/demo/shop log --oneline refs/remotes/origin/main..9e4e93c0496712982232fb52912de3ac621903d4
 
   KEEP worktree C:/demo/cursor/cart (cursor)
     branch: cursor/cart
@@ -91,23 +99,30 @@ Each rule has a test. If a check fails or times out, the entry is kept.
 - **Files:** changed, staged, untracked or gitignored files, or a file on disk marked skip-worktree or assume-unchanged, because Git hides edits to those.
 - **Repositories inside it:** a nested repository, worktree or submodule at any depth, including under `node_modules`.
 - **Linked folders:** a Windows junction at any depth.
-- **Stashes:** a stash made on its branch, or an autostash. A stash that names no branch keeps every entry.
-- **Unfinished operations:** a rebase, merge, cherry-pick, revert or bisect.
-- **Commits:** a detached commit that is on no branch or remote branch, even if a tag holds it, or refs that exist only in that worktree.
-- **Merges that are not confirmed:** this includes a branch that was deleted on the remote, and a repository with no default branch on `origin`. Pass `--allow-local-base` to compare with local `main` or `master` instead.
+- **Stashes:** any stash in the repository keeps every entry, because Git does not record which worktree made it. So does an autostash in that worktree.
+- **Unfinished operations:** a rebase, merge, cherry-pick, revert, bisect or notes merge, including one that will return to the branch or move it.
+- **Commits that would lose their last reference:** a detached commit, or an earlier commit in the worktree's or branch's log, that is on no local branch or confirmed remote branch. Amending, resetting, rebasing, or committing on a detached HEAD and switching away all leave such commits. A tag does not count. Refs that exist only in that worktree also keep it.
+- **Merges that are not confirmed:** the branch is not on the remote's default branch, or `origin` could not confirm it. The tool asks `origin` each time. If it is offline, not configured, slow to answer, or has moved on since your last fetch, nothing is called safe. A branch that was deleted on the remote does not count as merged.
 - **Moved folders:** a folder that is missing, unreadable, or belongs to another worktree.
 - **In use:** locked, on the default branch, or the folder you are in.
+- **Storage it cannot check:** a worktree with a split index, or a repository that stores refs as reftable.
 
 A branch without a worktree is called safe only if its commits are on the default branch.
 
 A squash merge is recognized when the default branch has contained the exact final version of every file the branch changed. If a file was merged with other edits, the entry is kept.
 
+### When no command is printed
+
+A command is printed only if the repository path, worktree path and branch name use letters A to Z, digits, spaces and `. _ - / \ :`, with no name starting with a dash. With any other character, such as a quote, `$` or an accented letter, a shell could read the command differently. The report then gives its judgement and the reason, and you remove the entry by hand.
+
+The commands that are printed work in PowerShell, Git Bash and POSIX shells.
+
 ### What it cannot know
 
-- **Whether someone is using a worktree.** A new worktree with no commits yet counts as merged and clean. `--check-orca` keeps worktrees that are open in Orca. For other tools, run `git worktree lock <path>` while they work.
-- **What happened after the report.** Run it again just before you remove anything, and fetch first so the comparison is current.
-- **Your shell.** Printed commands are quoted for PowerShell and Git Bash on Windows, and for POSIX shells such as `bash` elsewhere. In PowerShell on Linux or macOS, check the quotes before you paste.
-- **Older versions of your commits.** Commits you amended or reset away can exist only in a worktree's HEAD log, which is deleted with the worktree. The report does not check for them.
+- **Whether someone is using a worktree.** A new worktree with no commits yet counts as merged and clean, so an agent that has just started there would lose its folder. The report says this on every safe worktree. `--check-orca` keeps worktrees that are open in Orca. For other tools, run `git worktree lock <path>` while they work.
+- **What happened after the report.** Run it again just before you remove anything.
+- **Edits that Git itself misses.** If a file's size and timestamp are both unchanged, Git does not see the edit, and neither does this report.
+- **Settings for one worktree.** `git config --worktree` values are deleted with the worktree. The report does not check for them.
 
 ## Git settings on Windows
 
@@ -115,7 +130,7 @@ A squash merge is recognized when the default branch has contained the exact fin
 git-worktree-accel audit .
 ```
 
-`audit` compares 14 Git settings that can affect speed in large repositories and prints the `git config` commands to change them. It changes nothing. Gains were small and varied between runs when measured, so time `git status` in your own repository before and after.
+`audit` compares 14 Git settings that can affect speed in large repositories and prints the commands to change them: `git config`, and if needed `git commit-graph write` and `git multi-pack-index write`. It changes nothing. Gains were small and varied between runs when measured, so time `git status` in your own repository before and after.
 
 <details>
 <summary>The 14 settings</summary>
@@ -141,17 +156,18 @@ The effects are from Git's own documentation. Because of `feature.manyFiles`, Gi
 
 </details>
 
-`--defender-commands` also prints Windows Defender exclusion commands for you to review. An exclusion means Defender stops scanning that path, so use it only for code you trust.
-
 ## Options
 
 - `--json` prints JSON.
 - `--root <dir>` reports on every repository in a folder. You can also pass several paths.
-- `--git-timeout <seconds>` sets the limit for each Git command. The default is 30.
+- `--git-timeout <seconds>` sets the limit for each Git command, including the question to `origin`. The default is 30.
+- `--check-orca` runs the Orca command line from your `PATH`, or the program named by the `ORCA_CLI_COMMAND` environment variable.
+
+Git and Orca are never run from the current folder or from the repository being checked, even if `PATH` includes it.
 
 Run `git-worktree-accel <command> --help` for the rest. `prune-orphans` still works and prints the same report as `doctor`.
 
-The exit status is 0 when the report is complete, 1 when a check could not finish, and 2 for a removed or unknown option.
+The exit status is 0 when the report is complete, 1 when a check could not finish or no repository was found, and 2 for a removed or unknown option. If only `origin` could not be asked, the status is still 0 and every entry is kept.
 
 ## Development
 

@@ -16,8 +16,10 @@ import stat
 from typing import Callable, Sequence
 
 from .agents import infer_agent_hint
-from .git_ops import GitError, is_link_stat, norm_path, resolve_git_common_dir, run_git, filter_overrides
-from .shell import git_command
+from .git_ops import (
+    GitError, ask_remote, filter_overrides, is_link_stat, norm_path, resolve_git_common_dir, run_git,
+)  # fmt: skip
+from .shell import display, git_command, is_safe_name
 
 DEFAULT_STALE_DAYS = 14.0
 DEFAULT_WORKERS = 8
@@ -33,7 +35,12 @@ OPERATION_FILES = {
     "BISECT_LOG": "bisect",
     "BISECT_START": "bisect",
     "sequencer": "cherry-pick or revert",
+    "NOTES_MERGE_PARTIAL": "notes merge",
 }
+IN_USE_CAUTION = "check that no agent is using it, because one that has just started there looks the same"
+NO_COMMAND_NOTE = (
+    "no command printed: a name has characters that a shell could read differently, so {} by hand"
+)
 AUTOSTASH_FILES = ("MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash")
 
 
@@ -58,6 +65,7 @@ class Entry:
     reason: str = ""
     blockers: list[Blocker] = field(default_factory=list)
     commands: list[str] = field(default_factory=list)  # removes if safe, otherwise only inspects or saves
+    command_note: str = ""  # says why no command is printed
     git_dir: str | None = field(default=None, repr=False)
     merged_as: str | None = None  # "ancestor" | "landed"
     upstream_gone: bool = False
@@ -77,6 +85,7 @@ class PrimaryStatus:
 class RepoReport:
     path: str
     compared_with: str | None = None
+    remote_problem: str | None = None  # why origin could not confirm anything
     primary: PrimaryStatus | None = None
     entries: list[Entry] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -90,7 +99,9 @@ class Context:
     common_dir: Path
     default_branch: str | None
     base_ref: str | None
-    stashes: list[str]
+    remote_problem: str | None
+    confirmed: list[str]  # commits that origin's branches point to now
+    stash_count: int
     active_paths: dict[str, str]
     active_error: str | None
     busy_branches: dict[str, str]
@@ -104,24 +115,39 @@ class Context:
 # --- reading the repository -------------------------------------------------
 
 
-def _ref_exists(repo: str, ref: str) -> bool:
-    return run_git(repo, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], ok=(0, 1)).returncode == 0
-
-
-def detect_base_ref(repo: str, *, allow_local_base: bool = False) -> tuple[str | None, str | None]:
-    """Return ``(default_branch, full_ref)`` from refs already in the repository."""
+def _local_default_branch(repo: str) -> str | None:
+    """Guess the default branch from local refs, for a report that origin cannot confirm."""
     prefix = "refs/remotes/origin/"
     res = run_git(repo, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", f"{prefix}HEAD"], ok=(0, 1))
-    target = res.stdout.strip()
-    candidates = [target[len(prefix):]] if target.startswith(prefix) and target != f"{prefix}HEAD" else []
-    candidates += ["main", "master"]
-    for branch in candidates:
-        if _ref_exists(repo, prefix + branch):
-            return branch, prefix + branch
-    for branch in ("main", "master"):
-        if _ref_exists(repo, f"refs/heads/{branch}"):
-            return branch, (f"refs/heads/{branch}" if allow_local_base else None)
-    return None, None
+    target = res.stdout.rstrip("\n")
+    if target.startswith(prefix) and target != f"{prefix}HEAD":
+        return target[len(prefix):]
+    refs = run_git(repo, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"]).stdout.split("\n")
+    return next((b for b in ("main", "master") if f"{prefix}{b}" in refs or f"refs/heads/{b}" in refs), None)
+
+
+def confirm_remote(repo: str) -> tuple[str | None, str | None, str | None, list[str]]:
+    """Return ``(default branch, its tracking ref, problem, confirmed commits)``.
+
+    A remote-tracking ref counts only if origin says now that its branch is at the
+    same commit. Anything else could be out of date.
+    """
+    problem = None
+    branches: dict[str, str] = {}
+    try:
+        default, branches = ask_remote(repo)
+    except GitError as exc:
+        default, problem = _local_default_branch(repo), str(exc)
+    prefix = "refs/remotes/origin/"
+    tracking = {}
+    for line in run_git(repo, ["for-each-ref", "--format=%(refname)%00%(objectname)", prefix]).stdout.split("\n"):
+        ref, _, commit = line.partition("\0")
+        tracking[ref.removeprefix(prefix)] = commit
+    confirmed = sorted({commit for name, commit in branches.items() if tracking.get(name) == commit})
+    base_ref = prefix + default if default in tracking else None
+    if problem is None and tracking.get(default or "") != branches[default or ""]:
+        problem = f"origin/{default} has changed since the last fetch, so run git fetch and report again"
+    return default, base_ref, problem, confirmed
 
 
 def list_worktrees(repo: str) -> list[dict[str, str]]:
@@ -135,11 +161,26 @@ def list_worktrees(repo: str) -> list[dict[str, str]]:
     return records
 
 
-def _list_stashes(repo: str) -> list[str]:
+def _count_stashes(repo: str) -> int:
     if not run_git(repo, ["for-each-ref", "--format=%(refname)", "refs/stash"]).stdout.strip():
+        return 0
+    args = ["log", "--walk-reflogs", "-z", "--format=%H", "--no-show-signature", "refs/stash", "--"]
+    return max(1, len(run_git(repo, args).stdout.replace("\0", " ").split()))  # the log can be missing
+
+
+def _has_split_index(git_dir: Path) -> bool:
+    """Git updates the timestamp of a shared index file whenever it reads one."""
+    return any(git_dir.glob("sharedindex.*"))
+
+
+def _unreachable(ctx: Context, commits: set[str]) -> list[str]:
+    """Return these commits, and their ancestors, that no local or confirmed remote branch holds."""
+    wanted = sorted(c for c in commits if c.strip("0"))
+    if not wanted:
         return []
-    args = ["log", "--walk-reflogs", "-z", "--format=%gs", "--no-show-signature", "refs/stash", "--"]
-    return [line for line in run_git(repo, args).stdout.split("\0") if line]
+    lines = "\n".join([*wanted, *(f"^{c}" for c in ctx.confirmed)]) + "\n"
+    args = ["rev-list", "--ignore-missing", "--stdin", "--not", "--branches"]
+    return run_git(ctx.repo, args, stdin=lines).stdout.split()
 
 
 def _read_text(path: Path) -> str:
@@ -218,7 +259,9 @@ def check_lock(ctx: Context, entry: Entry) -> CheckResult:
 
 def check_files(ctx: Context, entry: Entry) -> CheckResult:
     """Look for changes, untracked files, ignored files, and edits that Git hides."""
-    assert entry.path is not None
+    assert entry.path is not None and entry.git_dir is not None
+    if _has_split_index(Path(entry.git_dir)):
+        return [Blocker("split-index", "it uses a split index, which cannot be read without updating a timestamp")]
     res = run_git(
         entry.path,
         ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--ignore-submodules=all"],
@@ -234,6 +277,11 @@ def check_files(ctx: Context, entry: Entry) -> CheckResult:
         (ignored if code == "!!" else changed).append(path)
         if "R" in code or "C" in code:
             next(records, None)  # the old name of a renamed file
+    if entry.head.strip("0"):
+        # The status above leaves out submodules, so compare the index itself too.
+        args = ["diff-index", "--cached", "--name-only", "-z", "--ignore-submodules=none", "--no-renames", "HEAD", "--"]
+        staged = run_git(entry.path, args).stdout.split("\0")
+        changed += [path for path in staged if path and path not in changed]
     found = []
     if changed:
         found.append(Blocker("changes", f"{len(changed)} changed, staged or untracked path(s)", sorted(changed)))
@@ -321,24 +369,37 @@ def check_operation(ctx: Context, entry: Entry) -> CheckResult:
 
 
 def check_stash(ctx: Context, entry: Entry) -> CheckResult:
-    """Match stash entries by the branch named in their message.
+    """Any stash could belong to any entry: Git records a branch name, which can change, and no folder."""
+    if not ctx.stash_count:
+        return []
+    text = f"the repository has {ctx.stash_count} stash(es), and Git does not record which worktree made them"
+    return [Blocker("stash", text)]
 
-    One that names no branch could belong to any worktree, so it counts for all.
+
+def check_history(ctx: Context, entry: Entry) -> CheckResult:
+    """Look for commits that only the logs deleted with this entry still name.
+
+    Commits that were amended, reset away or left behind by a switch are like this.
     """
-    own = unknown = 0
-    for message in ctx.stashes:
-        match = re.match(r"(?:WIP on|On) ([^:]+): ", message)
-        if not match or match.group(1).startswith("("):
-            unknown += 1
-        # Some Git versions record only the part after the last slash.
-        elif entry.branch and match.group(1) in (entry.branch, entry.branch.rpartition("/")[2]):
-            own += 1
-    found = []
-    if own:
-        found.append(Blocker("stash", f"{own} stash(es) made on this branch"))
-    if unknown:
-        found.append(Blocker("stash", f"{unknown} stash(es) that name no branch, so they could belong here"))
-    return found
+    commits: set[str] = set()
+    logs = []
+    if entry.git_dir:
+        git_dir = Path(entry.git_dir)
+        logs.append(git_dir / "logs" / "HEAD")
+        for path in git_dir.glob("*_HEAD"):  # ORIG_HEAD, FETCH_HEAD and similar
+            commits.update(re.findall(r"^[0-9a-f]{40,64}\b", _read_text(path), re.MULTILINE))
+    if entry.branch:
+        logs.append(ctx.common_dir / "logs" / "refs" / "heads" / entry.branch)
+    for log in logs:
+        for pair in re.findall(r"^([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ", _read_text(log), re.MULTILINE):
+            commits.update(pair)
+    lost = _unreachable(ctx, commits)
+    if entry.branch is None and entry.head in lost:
+        lost.remove(entry.head)  # check_merged reports the commit that is checked out
+    if not lost:
+        return []
+    text = f"{len(lost)} earlier commit(s) are on no local branch or confirmed remote branch, only in its history"
+    return [Blocker("lost-commits", text, lost)]
 
 
 def _changed_files(raw: str) -> set[tuple[str, str, str]]:
@@ -377,11 +438,11 @@ def check_merged(ctx: Context, entry: Entry) -> CheckResult:
         return [Blocker("not-merged", "it has no commits, so nothing can be confirmed as merged")]
     found = []
     if entry.branch is None:
-        args = ["for-each-ref", "--count=1", "--contains", entry.head, "refs/heads", "refs/remotes"]
-        if not run_git(ctx.repo, args).stdout.strip():
-            found.append(
-                Blocker("unsaved-commit", f"commit {entry.head} is not on any branch or remote branch")
-            )
+        if _unreachable(ctx, {entry.head}):
+            text = f"commit {entry.head} is not on any local branch or confirmed remote branch"
+            found.append(Blocker("unsaved-commit", text))
+    if ctx.remote_problem:
+        found.append(Blocker("unconfirmed-remote", f"could not confirm with the remote: {ctx.remote_problem}"))
     if ctx.base_ref is None:
         found.append(Blocker("not-merged", "no default branch on origin to compare with"))
         return found
@@ -421,18 +482,11 @@ def check_in_use(ctx: Context, entry: Entry) -> CheckResult:
     return found
 
 
-def check_printable(ctx: Context, entry: Entry) -> CheckResult:
-    """A command with an unprintable name would not paste correctly."""
-    if all((text or "").isprintable() for text in (ctx.repo, entry.path, entry.branch)):
-        return []
-    return [Blocker("unprintable-name", "its name has characters that cannot be printed in a command")]
-
-
 Check = Callable[[Context, Entry], CheckResult]
 WORKTREE_CHECKS: tuple[Check, ...] = (
-    check_lock, check_files, check_nested, check_operation, check_stash, check_merged, check_in_use, check_printable,
+    check_lock, check_files, check_nested, check_operation, check_stash, check_history, check_merged, check_in_use,
 )  # fmt: skip
-BRANCH_CHECKS: tuple[Check, ...] = (check_operation, check_stash, check_merged, check_printable)
+BRANCH_CHECKS: tuple[Check, ...] = (check_operation, check_stash, check_history, check_merged)
 
 
 # --- judging ----------------------------------------------------------------
@@ -442,10 +496,11 @@ def _inspect_commands(ctx: Context, entry: Entry) -> list[str]:
     """Commands that look at an entry or save its work. None of them removes anything."""
     codes = {b.code for b in entry.blockers}
     commands: list[str] = []
-    if "unprintable-name" in codes:
-        return commands
     if "unsaved-commit" in codes:
         commands.append(git_command(ctx.repo, ["branch", f"rescue-{entry.head[:12]}", entry.head]))
+    lost = [commit for b in entry.blockers if b.code == "lost-commits" for commit in b.paths]
+    if lost:
+        commands.append(git_command(ctx.repo, ["log", "--oneline", "--no-walk", *lost[:PATHS_SHOWN]]))
     if entry.path and "moved-or-missing" in codes:
         commands.append(git_command(ctx.repo, ["worktree", "list", "--verbose"]))
     elif entry.path:
@@ -486,7 +541,7 @@ def judge(ctx: Context, entry: Entry) -> Entry:
     if entry.kind == "worktree":
         attempt(check_location)
         if entry.git_dir is None:
-            checks = (check_lock, check_stash, check_merged, check_printable)
+            checks = (check_lock, check_stash, check_merged)
     for check in checks:
         attempt(check)
 
@@ -495,13 +550,16 @@ def judge(ctx: Context, entry: Entry) -> Entry:
         how = "merged into" if entry.merged_as == "ancestor" else "squash-merged: every changed file is on"
         entry.reason = f"{how} {ctx.base_label}"
         if entry.kind == "worktree":
-            entry.reason += ", and nothing in the folder is unsaved"
+            entry.reason += "; no changed, staged, untracked or ignored files found"
             if entry.branch and entry.merged_as == "landed":
                 entry.reason += " (the branch is kept, because git branch -d would refuse it)"
-        entry.commands = _remove_commands(ctx, entry)
+            entry.reason += f"; {IN_USE_CAUTION}"
     else:
         entry.reason = "; ".join(b.text for b in entry.blockers)
-        entry.commands = _inspect_commands(ctx, entry)
+    if all(is_safe_name(name) for name in (ctx.repo, entry.path, entry.branch, ctx.base_label) if name):
+        entry.commands = (_remove_commands if entry.safe else _inspect_commands)(ctx, entry)
+    else:
+        entry.command_note = NO_COMMAND_NOTE.format("remove it" if entry.safe else "look at it")
     return entry
 
 
@@ -517,13 +575,16 @@ def _unlisted_entries(ctx: Context, listed: list[dict[str, str]]) -> list[Entry]
             text = f"Git's entry {git_dir.name} does not say where its folder is"
             entry = Entry("worktree", str(git_dir), None, "", reason=text)
             entry.blockers.append(Blocker("moved-or-missing", text))
-            entry.commands = [git_command(ctx.repo, ["worktree", "list", "--verbose"])]
+            if is_safe_name(ctx.repo):
+                entry.commands = [git_command(ctx.repo, ["worktree", "list", "--verbose"])]
+            else:
+                entry.command_note = NO_COMMAND_NOTE.format("look at it")
             found.append(entry)
     return found
 
 
 def inspect_primary(
-    record: dict[str, str], default_branch: str | None, base_ref: str | None, stale_days: float
+    record: dict[str, str], common_dir: Path, default_branch: str | None, base_ref: str | None, stale_days: float
 ) -> PrimaryStatus:
     """Describe the main checkout. It is never offered for removal."""
     path = record["worktree"]
@@ -531,8 +592,9 @@ def inspect_primary(
     status = PrimaryStatus(path=path, branch=branch)
     if "bare" in record:
         return status
-    args = ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=all"]
-    status.changed_files = run_git(path, args, config=filter_overrides(path)).stdout.count("\0")
+    if not _has_split_index(common_dir):
+        args = ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=all"]
+        status.changed_files = run_git(path, args, config=filter_overrides(path)).stdout.count("\0")
     if default_branch and branch != default_branch:
         status.stale_reasons.append(f"not on {default_branch}")
     if base_ref and record.get("HEAD", "").strip("0"):
@@ -558,7 +620,6 @@ def inspect_repo(
     active_paths: dict[str, str] | None = None,
     active_error: str | None = None,
     stale_days: float = DEFAULT_STALE_DAYS,
-    allow_local_base: bool = False,
     workers: int = DEFAULT_WORKERS,
 ) -> RepoReport:
     """Report on every linked worktree and local branch of one repository."""
@@ -568,14 +629,16 @@ def inspect_repo(
         common_dir = resolve_git_common_dir(asked)
         listed = list_worktrees(asked)
         repo = report.path = os.path.normpath(listed[0]["worktree"])
-        default_branch, base_ref = detect_base_ref(asked, allow_local_base=allow_local_base)
+        default_branch, base_ref, report.remote_problem, confirmed = confirm_remote(asked)
         storage = run_git(asked, ["config", "--null", "--get", "extensions.refStorage"], ok=(0, 1)).stdout.strip("\0")
         ctx = Context(
             repo=repo,
             common_dir=common_dir,
             default_branch=default_branch,
             base_ref=base_ref,
-            stashes=_list_stashes(asked),
+            remote_problem=report.remote_problem,
+            confirmed=confirmed,
+            stash_count=_count_stashes(asked),
             active_paths=active_paths or {},
             active_error=active_error,
             busy_branches=_find_busy_branches(common_dir),
@@ -594,7 +657,7 @@ def inspect_repo(
         checked_out = {rec.get("branch") for rec in listed}
         by_branch = {e.branch: e for e in entries if e.branch}
         fmt = "--format=%(refname)%00%(objectname)%00%(upstream:track)"
-        for line in run_git(asked, ["for-each-ref", fmt, "refs/heads"]).stdout.splitlines():
+        for line in run_git(asked, ["for-each-ref", fmt, "refs/heads"]).stdout.split("\n")[:-1]:
             ref, head, track = line.split("\0")
             branch = ref.removeprefix("refs/heads/")
             if ref not in checked_out and branch not in {"main", "master", default_branch}:
@@ -609,7 +672,7 @@ def inspect_repo(
         report.errors += [
             f"{e.path or e.branch}: {b.text}" for e in report.entries for b in e.blockers if b.code == "unknown"
         ]
-        report.primary = inspect_primary(listed[0], default_branch, base_ref, stale_days)
+        report.primary = inspect_primary(listed[0], common_dir, default_branch, base_ref, stale_days)
     except (GitError, OSError, ValueError, KeyError, IndexError) as exc:
         report.errors.append(str(exc))
     return report
@@ -618,21 +681,7 @@ def inspect_repo(
 # --- printing ---------------------------------------------------------------
 
 
-def display(text: str) -> str:
-    """Escape control characters so a file name cannot change the report's layout."""
-    return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in text)
-
-
-def format_report_text(reports: Sequence[RepoReport], *, verbose: bool = False, encoding: str = "utf-8") -> str:
-    """Format the report. ``encoding`` is the console's, so no command is printed garbled."""
-
-    def can_print(text: str) -> bool:
-        try:
-            text.encode(encoding)
-        except UnicodeEncodeError:
-            return False
-        return True
-
+def format_report_text(reports: Sequence[RepoReport], *, verbose: bool = False) -> str:
     lines = ["Git worktree report (nothing was changed; this tool never runs the commands it prints)"]
     for rep in reports:
         lines += ["", f"Repository: {display(rep.path)}"]
@@ -641,8 +690,10 @@ def format_report_text(reports: Sequence[RepoReport], *, verbose: bool = False, 
             changed = rep.primary.changed_files
             extra = "" if changed is None else f", {changed} changed file(s)"
             lines.append(f"  Main checkout: {display(rep.primary.branch)}, {state}{extra}")
-        if rep.compared_with:
-            lines.append(f"  Compared with: {display(rep.compared_with)}, as of the last fetch")
+        if rep.remote_problem:
+            lines.append(f"  Could not confirm with the remote: {display(rep.remote_problem)}")
+        elif rep.compared_with:
+            lines.append(f"  Compared with: {display(rep.compared_with)}, confirmed with the remote just now")
         if rep.entries:
             safe = sum(e.safe for e in rep.entries)
             lines.append(f"  Safe to remove: {safe} of {len(rep.entries)}")
@@ -657,7 +708,7 @@ def format_report_text(reports: Sequence[RepoReport], *, verbose: bool = False, 
             if verbose and entry.head:
                 lines.append(f"    commit: {entry.head}")
             if entry.safe:
-                lines.append(f"    why: {entry.reason}")
+                lines.append(f"    why: {display(entry.reason)}")
             for blocker in entry.blockers:
                 lines.append(f"    why: {display(blocker.text)}")
                 lines += [f"      {display(path)}" for path in blocker.paths[:PATHS_SHOWN]]
@@ -665,10 +716,8 @@ def format_report_text(reports: Sequence[RepoReport], *, verbose: bool = False, 
                     lines.append(f"      ... and {len(blocker.paths) - PATHS_SHOWN} more")
             if entry.commands:
                 lines.append("    to remove it:" if entry.safe else "    to look closer or save work:")
-            for command in entry.commands:
-                if can_print(command):
-                    lines.append(f"      {command}")
-                else:
-                    lines.append("      (this output cannot show the command; run it in a console window, or use --json)")
+            lines += [f"      {command}" for command in entry.commands]
+            if entry.command_note:
+                lines.append(f"    {entry.command_note}")
         lines += [f"  Error: {display(err)}" for err in rep.errors]
     return "\n".join(lines)

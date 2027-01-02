@@ -4,7 +4,7 @@
 >
 > Review of version 0.1.0 found that its cleanup commands can delete work that is not safe to delete, including a nested repository inside a worktree, commits that exist nowhere else, and edits set aside during a paused rebase. Two attempts to fix this, and two attempts at a report-only version, did not pass independent review. If you have 0.1.0 installed, do not run any command or flag that removes, prunes or cleans up worktrees or branches. Use `git worktree list`, `git status` and `git worktree remove` (without `--force`) yourself instead.
 >
-> The Git settings in the `audit` report and the benchmark are read-only and unaffected. The code stays here for reference.
+> The review also found that `audit --defender-commands` can print unsafe commands for unusual folder names; read any printed command before running it. The code stays here for reference.
 
 [![CI](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml/badge.svg)](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

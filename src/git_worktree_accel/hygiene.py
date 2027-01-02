@@ -393,9 +393,8 @@ def check_history(ctx: Context, entry: Entry) -> CheckResult:
     for log in logs:
         for pair in re.findall(r"^([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ", _read_text(log), re.MULTILINE):
             commits.update(pair)
-    lost = _unreachable(ctx, commits)
-    if entry.branch is None and entry.head in lost:
-        lost.remove(entry.head)  # check_merged reports the commit that is checked out
+    checked_out = entry.head if entry.branch is None else None  # check_merged reports this one
+    lost = [commit for commit in _unreachable(ctx, commits) if commit != checked_out]
     if not lost:
         return []
     text = f"{len(lost)} earlier commit(s) are on no local branch or confirmed remote branch, only in its history"

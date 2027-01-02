@@ -88,7 +88,7 @@ def busy_repo(repo: Repo, monkeypatch) -> Repo:
         os.utime(gitdir, (later - 9e5, later - 9e5))
     for path in (repo.path / ".git").rglob("sharedindex.*"):
         os.utime(path, (later - 9e5, later - 9e5))
-    monkeypatch.setattr(cli, "load_orca_active_paths", lambda: ({}, "available (0 active path(s))"))
+    monkeypatch.setattr(cli, "load_orca_active_paths", lambda targets: ({}, "available (0 active path(s))"))
     return repo
 
 
@@ -234,42 +234,45 @@ def test_inherited_git_variables_do_not_change_the_repository(repo: Repo, comman
 
 
 def _plant(folder: Path) -> Path:
-    """Put fake programs in a folder. Each leaves a mark if it runs."""
+    """Put fake programs in a folder. Each leaves a mark, or fails, if it runs."""
     mark = folder.parent / "planted-ran"
-    if os.name == "nt":
-        for name in ("git", "orca", "sh", "ssh", "taskkill", "git-upload-pack"):
-            shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", folder / f"{name}.exe")
+    names = ("git", "orca", "sh", "ssh", "taskkill", "git-upload-pack")
+    for name in names:
+        (folder / name).write_text(f"#!/bin/sh\ntouch '{mark.as_posix()}'\nexit 1\n", encoding="utf-8")
+        (folder / name).chmod(0o755)
+        if os.name == "nt":
             for suffix in ("bat", "cmd"):
                 (folder / f"{name}.{suffix}").write_text(f'@echo x>"{mark}"\n@exit /b 1\n', encoding="utf-8")
-    else:
-        for name in ("git", "orca", "sh", "ssh", "git-upload-pack"):
-            (folder / name).write_text(f"#!/bin/sh\ntouch '{mark}'\nexit 1\n", encoding="utf-8")
-            (folder / name).chmod(0o755)
+    if os.name == "nt":
+        shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", folder / "git.exe")
     return mark
 
 
-@pytest.mark.parametrize("where", ["current folder", "relative PATH", "target on PATH", "subfolder"])
-def test_a_planted_git_is_never_run(repo: Repo, where: str) -> None:
+@pytest.mark.parametrize("where", ["current folder", "relative PATH", "relative folder", "target on PATH", "subfolder"])
+@pytest.mark.parametrize("remote", ["folder", "ssh"])
+def test_a_planted_program_is_never_run(repo: Repo, where: str, remote: str) -> None:
     (repo.path / "sub").mkdir()
-    mark = _plant(repo.path)
-    env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODEFAULTCURRENTDIRECTORYINEXEPATH", "ORCA_CLI_COMMAND")}
+    (repo.root / "tools").mkdir()
+    marks = [_plant(repo.path), _plant(repo.root / "tools")]
+    if remote == "ssh":
+        repo.git("remote", "set-url", "origin", "ssh://nobody@example.invalid/x.git")
+    hidden = ("NODEFAULTCURRENTDIRECTORYINEXEPATH", "ORCA_CLI_COMMAND")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in hidden}
     env["PYTHONPATH"] = str(SOURCE.parent)
-    cwd, target = repo.path, "."
-    if where == "relative PATH":
-        env["PATH"] = os.pathsep.join(["", ".", env["PATH"]])
-    elif where == "target on PATH":
-        cwd, target = repo.root, str(repo.path)
-        env["PATH"] = str(repo.path) + os.pathsep + env["PATH"]
-    elif where == "subfolder":
-        cwd = repo.path / "sub"
-        env["PATH"] = str(repo.path) + os.pathsep + env["PATH"]
+    cwd, target, extra = {
+        "current folder": (repo.path, ".", []),
+        "relative PATH": (repo.path, ".", ["", "."]),
+        "relative folder": (repo.root, str(repo.path), ["tools"]),
+        "target on PATH": (repo.root, str(repo.path), [str(repo.path)]),
+        "subfolder": (repo.path / "sub", ".", [str(repo.path)]),
+    }[where]
+    env["PATH"] = os.pathsep.join([*extra, env["PATH"]])
     for command in (["doctor", target, "--check-orca"], ["audit", target]):
         proc = subprocess.run(
-            [sys.executable, "-m", "git_worktree_accel", *command, "--json"], cwd=cwd, env=env, capture_output=True, text=True
+            [sys.executable, "-m", "git_worktree_accel", *command], cwd=cwd, env=env, capture_output=True, text=True, check=False
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert '"error": null' in proc.stdout or '"errors": []' in proc.stdout
-    assert not mark.exists()
+    assert not any(mark.exists() for mark in marks)
 
 
 def test_git_is_an_absolute_path_outside_the_checkout(repo: Repo, monkeypatch) -> None:

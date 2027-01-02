@@ -189,6 +189,7 @@ def test_staged_submodule_removal_is_kept(repo: Repo) -> None:
     _add_submodule(repo, repo.add("with-sub"))
     wt = repo.root / "plain"
     repo.git("worktree", "add", "-q", "-b", "plain", str(wt), "origin/main")
+    repo.git("config", "submodule.lib.ignore", "all")  # must not hide the removal
     repo.git("rm", "-q", "--cached", "lib", cwd=wt)
     entry = repo.entry("plain")
     assert codes(entry) == {"changes"}
@@ -485,18 +486,18 @@ def _unconfigured(repo: Repo) -> None:
     repo.git("config", "--remove-section", "remote.origin")
 
 
+# These change the remote itself. A push could update the local copy of its refs too.
 def _main_moved_on(repo: Repo) -> None:
-    tree = repo.git("rev-parse", "main^{tree}")
-    new = repo.git("commit-tree", "-p", "main", "-m", "someone else", tree)
-    repo.git("push", "-q", str(repo.origin), f"{new}:refs/heads/main")
+    new = repo.git("commit-tree", "-p", "main", "-m", "someone else", "main^{tree}", cwd=repo.origin)
+    repo.git("update-ref", "refs/heads/main", new, cwd=repo.origin)
 
 
 def _main_rewound(repo: Repo) -> None:
-    repo.git("push", "-q", "--force", str(repo.origin), "main~1:refs/heads/main")
+    repo.git("update-ref", "refs/heads/main", "main~1", cwd=repo.origin)
 
 
 def _default_renamed(repo: Repo) -> None:
-    repo.git("push", "-q", str(repo.origin), "main~1:refs/heads/trunk")
+    repo.git("update-ref", "refs/heads/trunk", "main~1", cwd=repo.origin)
     repo.git("symbolic-ref", "HEAD", "refs/heads/trunk", cwd=repo.origin)
     repo.git("update-ref", "-d", "refs/heads/main", cwd=repo.origin)
 

@@ -85,33 +85,38 @@ def _off_limits(folder: str) -> tuple[str, bool]:
 
 
 @lru_cache(maxsize=None)
-def _search_path(name: str, suffixes: tuple[str, ...], search: str, avoid: tuple[str, ...]) -> str | None:
+def _usable_folders(search: str, avoid: tuple[str, ...]) -> tuple[str, ...]:
     blocked = [_off_limits(folder) for folder in avoid]
+    usable = []
     for raw in search.split(os.pathsep):
         folder = raw.strip('"')
         if not os.path.isabs(folder):
-            continue  # an empty or relative entry means the current folder
+            continue  # an empty or relative entry depends on the current folder
         real = norm_path(os.path.realpath(folder))
-        if any(real == root or (whole and real.startswith(root.rstrip(os.sep) + os.sep)) for root, whole in blocked):
-            continue
-        for suffix in suffixes:
+        if not any(real == root or (whole and real.startswith(root.rstrip(os.sep) + os.sep)) for root, whole in blocked):
+            usable.append(folder)
+    return tuple(usable)
+
+
+def program_folders(*targets: str | os.PathLike[str]) -> tuple[str, ...]:
+    """Return the PATH folders to look for programs in.
+
+    Windows looks in the current folder first, so a cloned repository could supply
+    its own git.exe. This leaves out the current folder, each target, and anything
+    in the checkouts they belong to.
+    """
+    avoid = (os.getcwd(), *(os.path.abspath(os.fspath(target)) for target in targets))
+    return _usable_folders(os.environ.get("PATH", ""), avoid)
+
+
+def find_program(name: str, *targets: str | os.PathLike[str], suffixes: tuple[str, ...] = (".exe",)) -> str | None:
+    """Return a program's absolute path, or None. ``suffixes`` applies on Windows only."""
+    for folder in program_folders(*targets):
+        for suffix in suffixes if os.name == "nt" else ("",):
             candidate = os.path.join(folder, name + suffix)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
     return None
-
-
-def find_program(name: str, target: str | os.PathLike[str], suffixes: tuple[str, ...] = (".exe",)) -> str | None:
-    """Return the absolute path of a program on PATH, or None.
-
-    Windows looks in the current folder first, so a cloned repository could supply
-    its own git.exe. This never looks in the current folder or in ``target``, or
-    anywhere in the checkouts they belong to. ``suffixes`` applies on Windows only.
-    """
-    if os.name != "nt":
-        suffixes = ("",)
-    avoid = (os.getcwd(), os.path.abspath(os.fspath(target)))
-    return _search_path(name, suffixes, os.environ.get("PATH", ""), avoid)
 
 
 def find_git_exe(target: str | os.PathLike[str]) -> str:
@@ -190,7 +195,8 @@ def run_git(
             text=True,
             encoding="utf-8",
             errors="surrogateescape",
-            env=git_env(overrides),
+            # Git starts ssh and other helpers by name, so they get the same folders.
+            env={**git_env(overrides), "PATH": os.pathsep.join(program_folders(repo_path))},
         )
     except (OSError, ValueError) as exc:
         raise GitError(f"could not start git: {exc}") from exc

@@ -163,7 +163,7 @@ The effects are from Git's own documentation. Because of `feature.manyFiles`, Gi
 - `--git-timeout <seconds>` sets the limit for each Git command, including the question to `origin`. The default is 30.
 - `--check-orca` runs the Orca command line from your `PATH`, or the program named by the `ORCA_CLI_COMMAND` environment variable.
 
-Git and Orca are never run from the current folder or from the repository being checked, even if `PATH` includes it.
+Git, the helpers it starts (such as `ssh`) and Orca are never run from the current folder or from the repository being checked, even if `PATH` includes it.
 
 Run `git-worktree-accel <command> --help` for the rest. `prune-orphans` still works and prints the same report as `doctor`.
 

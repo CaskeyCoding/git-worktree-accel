@@ -6,8 +6,9 @@ import json
 import os
 import re
 import subprocess
+from typing import Sequence
 
-from .git_ops import find_program, norm_path
+from .git_ops import find_program, norm_path, program_folders
 
 ACTIVE_ORCA_AGENT_STATES = frozenset({
     "working",
@@ -91,13 +92,13 @@ def parse_orca_active_worktrees(payload: dict) -> dict[str, str]:
     return active
 
 
-def load_orca_active_paths(timeout: float = 20.0) -> tuple[dict[str, str], str]:
+def load_orca_active_paths(targets: Sequence[str], timeout: float = 20.0) -> tuple[dict[str, str], str]:
     """Optionally query ``orca worktree ps --json`` (read-only) for live sessions."""
     env_orca = os.environ.get("ORCA_CLI_COMMAND")
     if env_orca and os.path.isabs(env_orca) and os.path.isfile(env_orca):
         orca_exe: str | None = env_orca
     else:
-        orca_exe = find_program("orca", os.getcwd(), (".exe", ".cmd", ".bat"))
+        orca_exe = find_program("orca", *targets, suffixes=(".exe", ".cmd", ".bat"))
     if not orca_exe:
         return {}, "unavailable (orca CLI not on PATH)"
     try:
@@ -109,6 +110,7 @@ def load_orca_active_paths(timeout: float = 20.0) -> tuple[dict[str, str], str]:
             errors="replace",
             timeout=timeout,
             shell=False,
+            env={**os.environ, "PATH": os.pathsep.join(program_folders(*targets))},
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

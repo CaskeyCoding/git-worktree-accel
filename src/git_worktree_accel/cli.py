@@ -59,10 +59,11 @@ def _print_json(payload: dict) -> None:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    targets = _targets(args)
     active: dict[str, str] = {}
     active_error = None
     if args.check_orca:
-        active, note = load_orca_active_paths()
+        active, note = load_orca_active_paths(targets)
         active_error = None if note.startswith("available") else note
     reports = [
         inspect_repo(
@@ -72,7 +73,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             stale_days=args.stale_days,
             workers=args.workers,
         )
-        for path in _targets(args)
+        for path in targets
     ]
     if args.json:
         _print_json({

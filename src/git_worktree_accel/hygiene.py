@@ -185,11 +185,12 @@ def check_location(ctx: Context, entry: Entry) -> CheckResult:
         return [Blocker("moved-or-missing", "the folder is not there; it may have been moved or deleted by hand")]
     except OSError as exc:
         return [Blocker("moved-or-missing", f"the folder cannot be read: {exc.strerror}")]
+    query = ["rev-parse", "--path-format=absolute"]
+    wanted = ["--absolute-git-dir", "--git-common-dir", "--show-toplevel"]
     try:
-        out = run_git(
-            entry.path,
-            ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"],
-        ).stdout.splitlines()
+        out = run_git(entry.path, [*query, *wanted]).stdout.split("\n")[:-1]
+        if len(out) != len(wanted):  # a path contains a line break, so ask for each one alone
+            out = [run_git(entry.path, [*query, item]).stdout[:-1] for item in wanted]
     except GitError as exc:
         return [Blocker("moved-or-missing", f"the folder is not a working worktree: {exc}")]
     if len(out) == 3:

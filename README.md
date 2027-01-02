@@ -106,6 +106,7 @@ A squash merge is recognized when the default branch has contained the exact fin
 
 - **Whether someone is using a worktree.** A new worktree with no commits yet counts as merged and clean. `--check-orca` keeps worktrees that are open in Orca. For other tools, run `git worktree lock <path>` while they work.
 - **What happened after the report.** Run it again just before you remove anything, and fetch first so the comparison is current.
+- **Your shell.** Printed commands are quoted for PowerShell and Git Bash on Windows, and for POSIX shells such as `bash` elsewhere. In PowerShell on Linux or macOS, check the quotes before you paste.
 - **Older versions of your commits.** Commits you amended or reset away can exist only in a worktree's HEAD log, which is deleted with the worktree. The report does not check for them.
 
 ## Git settings on Windows

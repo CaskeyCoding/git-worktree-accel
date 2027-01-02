@@ -22,7 +22,27 @@ from git_worktree_accel.tuning import TUNING_PROFILE, build_defender_commands
 from .conftest import Repo
 
 SOURCE = Path(git_ops.__file__).resolve().parents[1]
-SHELLS = [s for s in ("pwsh", "powershell.exe", "bash", "sh") if shutil.which(s)]
+
+
+def find_shells() -> dict[str, str]:
+    """Shells the printed commands are meant for. Off Windows the quoting is for POSIX shells."""
+    if os.name != "nt":
+        return {name: path for name in ("bash", "sh") if (path := shutil.which(name))}
+    found = {name: path for name in ("pwsh", "powershell.exe") if (path := shutil.which(name))}
+    # Plain "bash" can be the WSL launcher in System32, so take the one that ships with Git.
+    exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+    for name in ("bash", "sh"):
+        path = Path(exec_path).parents[2] / "bin" / f"{name}.exe"
+        if path.is_file():
+            found[name] = str(path)
+    return found
+
+
+SHELLS = find_shells()
+
+
+def test_a_posix_shell_was_found() -> None:
+    assert "bash" in SHELLS  # without it the paste tests below would be skipped in silence
 
 
 def run_cli(*args: str, **env: str) -> subprocess.CompletedProcess[bytes]:
@@ -35,8 +55,8 @@ def run_cli(*args: str, **env: str) -> subprocess.CompletedProcess[bytes]:
 
 
 def run_in_shell(shell: str, command: str) -> subprocess.CompletedProcess[str]:
-    flags = ["-NoProfile", "-NonInteractive", "-Command"] if "p" in shell[:4] and shell != "bash" else ["-c"]
-    return subprocess.run([shell, *flags, command], capture_output=True, text=True, check=False)
+    flags = ["-c"] if shell in ("bash", "sh") else ["-NoProfile", "-NonInteractive", "-Command"]
+    return subprocess.run([SHELLS[shell], *flags, command], capture_output=True, text=True, check=False)
 
 
 def test_report_lists_judgement_reason_and_commands(repo: Repo, capsys) -> None:

@@ -1,4 +1,4 @@
-"""Safe, non-interactive Git subprocess helpers and repository discovery."""
+"""The only way this package runs Git: a fixed list of commands that cannot write."""
 
 from __future__ import annotations
 
@@ -7,39 +7,52 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
-DEFAULT_GIT_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 30.0
 REPARSE_POINT_FLAG = 0x400
 
-READ_ONLY_SUBCOMMANDS = frozenset({
-    "cherry",
-    "config",
-    "log",
-    "merge-base",
-    "merge-tree",
-    "remote",
-    "rev-list",
-    "rev-parse",
-    "status",
-    "symbolic-ref",
-    "version",
-    "worktree",
+# Each command must start with one of these. Anything else is refused, so a
+# command that changes a repository cannot be added by accident.
+READ_ONLY_COMMANDS: tuple[tuple[str, ...], ...] = (
+    ("config", "--null", "--get"),
+    ("config", "--null", "--name-only", "--get-regexp"),
+    ("diff-tree", "-r", "-z", "--raw"),
+    ("for-each-ref",),
+    ("log",),
+    ("ls-files", "-s", "-v", "-z"),
+    ("merge-base",),
+    ("rev-list", "--left-right", "--count"),
+    ("rev-parse",),
+    ("status", "--porcelain"),
+    ("worktree", "list", "--porcelain", "-z"),
+)
+
+# Inherited variables such as GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE point Git
+# at another repository, so none are passed on except the ones that choose
+# which user and system config files to read.
+KEPT_GIT_VARIABLES = frozenset({
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
 })
 
-BANNED_SUBCOMMANDS = frozenset({
-    "branch",
-    "checkout",
-    "clean",
-    "fetch",
-    "gc",
-    "pull",
-    "push",
-    "rebase",
-    "reset",
-    "stash",
-    "switch",
-})
+# Any command that reads the index can start the fsmonitor daemon or hook, which
+# writes inside .git. Both caches can also hide a change.
+SAFE_CONFIG = {"core.fsmonitor": "false", "core.untrackedCache": "false"}
+
+_timeout: float | None = DEFAULT_TIMEOUT
+
+
+class GitError(RuntimeError):
+    """A Git command failed, so its answer is unknown."""
+
+
+def set_git_timeout(seconds: float) -> None:
+    """Set the limit for each Git command. 0 removes the limit."""
+    global _timeout
+    _timeout = seconds or None
 
 
 def norm_path(path: str | os.PathLike[str]) -> str:
@@ -48,7 +61,7 @@ def norm_path(path: str | os.PathLike[str]) -> str:
 
 
 def is_link_stat(st: os.stat_result) -> bool:
-    """Return True if stat result represents a symlink or Windows reparse point/junction."""
+    """Return True for a symlink, or a Windows junction or other reparse point."""
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & REPARSE_POINT_FLAG)
 
 
@@ -64,163 +77,140 @@ def find_git_exe() -> str:
         ):
             if os.path.isfile(candidate):
                 return candidate
-    raise FileNotFoundError("git executable not found on PATH")
+    raise GitError("git was not found on PATH")
 
 
-def git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a non-interactive environment so automated git calls never hang."""
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GCM_INTERACTIVE"] = "never"
-    env["GIT_PAGER"] = "cat"
-    env["LC_ALL"] = "C"
-    if extra:
-        env.update(extra)
+def git_env(config: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an environment that cannot redirect Git, prompt, or take optional locks."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") or k.upper() in KEPT_GIT_VARIABLES}
+    env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GCM_INTERACTIVE="never",
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_GRAFT_FILE=os.devnull,
+        GIT_NO_LAZY_FETCH="1",
+        LC_ALL="C",
+    )
+    if config:
+        env["GIT_CONFIG_COUNT"] = str(len(config))
+        for idx, (key, value) in enumerate(config.items()):
+            env[f"GIT_CONFIG_KEY_{idx}"] = key
+            env[f"GIT_CONFIG_VALUE_{idx}"] = value
     return env
 
 
+def _stop_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Stop Git. On Windows git.exe can be a launcher, so stop its children as well."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    proc.kill()
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def run_git(
-    repo_path: str | os.PathLike[str] | None,
+    repo_path: str | os.PathLike[str],
     args: Sequence[str],
     *,
-    git_exe: str | None = None,
-    timeout: float = DEFAULT_GIT_TIMEOUT,
-    no_optional_locks: bool = False,
-    read_only: bool = False,
-    env: dict[str, str] | None = None,
+    ok: Iterable[int] = (0,),
+    config: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute git with ``shell=False`` and safety guards."""
-    if not args:
-        raise ValueError("git args must not be empty")
-    subcmd = args[0]
-    if subcmd in BANNED_SUBCOMMANDS:
-        raise ValueError(f"Refused unsafe git subcommand: {subcmd!r}")
-    if read_only:
-        if subcmd not in READ_ONLY_SUBCOMMANDS:
-            raise ValueError(f"Refused non-read-only git subcommand: {subcmd!r}")
-        if subcmd == "worktree" and (len(args) < 2 or args[1] != "list"):
-            raise ValueError(f"Refused mutating git worktree subcommand: {list(args)!r}")
-        if subcmd == "config" and not any(flag in args[1:] for flag in ("--get", "--get-all", "--list", "-l")):
-            raise ValueError(f"Refused mutating git config invocation: {list(args)!r}")
-        if subcmd == "remote" and (len(args) < 2 or args[1] != "get-url"):
-            raise ValueError(f"Refused non-read-only git remote subcommand: {list(args)!r}")
-        if subcmd == "merge-tree" and (len(args) < 2 or args[1] != "--write-tree"):
-            raise ValueError(f"Refused unexpected git merge-tree invocation: {list(args)!r}")
+    """Run one read-only Git command. Raise GitError unless it exits with a code in ``ok``."""
+    allowed = any(tuple(args[: len(prefix)]) == prefix for prefix in READ_ONLY_COMMANDS)
+    if not allowed or any(arg.startswith("--output") for arg in args):
+        raise ValueError(f"Refused a Git command that is not on the read-only list: {list(args)!r}")
+    # "git config" must report the real settings, so it runs without overrides.
+    overrides = None if args[0] == "config" else {**SAFE_CONFIG, **(config or {})}
 
-    exe = git_exe or find_git_exe()
-    cmd: list[str] = [exe]
-    if no_optional_locks:
-        cmd.append("--no-optional-locks")
-    if repo_path is not None:
-        cmd.extend(["-C", os.fspath(repo_path)])
-    cmd.extend(args)
-
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env if env is not None else git_env(),
-        shell=False,
-        check=False,
-    )
+    try:
+        proc = subprocess.Popen(
+            [find_git_exe(), "-C", os.fspath(repo_path), *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            env=git_env(overrides),
+        )
+    except (OSError, ValueError) as exc:
+        raise GitError(f"could not start git: {exc}") from exc
+    try:
+        out, err = proc.communicate(timeout=_timeout)
+    except subprocess.TimeoutExpired:
+        _stop_process_tree(proc)
+        raise GitError(
+            f"git {args[0]} timed out after {_timeout:g} s (raise the limit with --git-timeout)"
+        ) from None
+    except BaseException:
+        proc.kill()
+        raise
+    if proc.returncode not in ok:
+        detail = err.strip().splitlines()
+        raise GitError(f"git {args[0]} failed: {detail[0] if detail else f'exit {proc.returncode}'}")
+    return subprocess.CompletedProcess(list(args), proc.returncode, out, err)
 
 
-def resolve_git_common_dir(
-    repo_path: str | os.PathLike[str],
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> Path | None:
-    """Resolve the absolute common ``.git`` directory for a repo or linked worktree."""
-    res = run_git(
-        repo_path,
-        ["rev-parse", "--git-common-dir"],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return None
-    raw = res.stdout.strip()
-    if os.path.isabs(raw):
-        return Path(raw).resolve()
-    return (Path(repo_path) / raw).resolve()
+def filter_overrides(repo_path: str | os.PathLike[str]) -> dict[str, str]:
+    """Config that stops ``git status`` from running programs the repository configures.
 
-
-def resolve_repo_toplevel(
-    path: str | os.PathLike[str],
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> Path | None:
-    """Resolve the working-tree root containing ``path``, or None if not in a git repo."""
-    res = run_git(
-        path,
-        ["rev-parse", "--show-toplevel"],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return None
-    return Path(res.stdout.strip()).resolve()
-
-
-def discover_repos(
-    roots: Iterable[str | os.PathLike[str]] = (),
-    explicit_repos: Iterable[str | os.PathLike[str]] = (),
-) -> list[str]:
-    """Discover primary git checkouts (directories containing a real ``.git`` directory).
-
-    Skips linked worktrees (where ``.git`` is a file), worktree container folders
-    (``.wt*``), and symlinked or junctioned directories.
+    A clean filter such as Git LFS can write inside .git. Without it, a file
+    whose timestamp changed is reported as modified, which is the safe answer.
     """
-    found: list[str] = []
-    seen: set[str] = set()
+    config: dict[str, str] = {}
+    res = run_git(repo_path, ["config", "--null", "--name-only", "--get-regexp", r"^filter\."], ok=(0, 1))
+    for key in res.stdout.split("\0"):
+        if key.endswith((".clean", ".smudge", ".process")):
+            config[key] = ""
+        elif key.endswith(".required"):
+            config[key] = "false"
+    return config
+
+
+def resolve_git_common_dir(repo_path: str | os.PathLike[str]) -> Path:
+    """Resolve the ``.git`` directory shared by a repository and its worktrees."""
+    out = run_git(repo_path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout
+    return Path(out.rstrip("\n"))
+
+
+def discover_repos(roots: Iterable[str | os.PathLike[str]]) -> list[str]:
+    """Find main checkouts (folders with a real ``.git`` directory) in each root.
+
+    Skips linked worktrees, ``.wt*`` folders, and linked folders.
+    """
+    found: dict[str, str] = {}
 
     def add_if_primary(candidate: str) -> None:
-        git_entry = os.path.join(candidate, ".git")
         try:
-            st = os.lstat(git_entry)
+            st = os.lstat(os.path.join(candidate, ".git"))
         except OSError:
             return
-        if not stat.S_ISDIR(st.st_mode) or is_link_stat(st):
-            return
-        key = norm_path(os.path.realpath(candidate))
-        if key not in seen:
-            seen.add(key)
-            found.append(os.path.abspath(candidate))
-
-    for repo in explicit_repos:
-        raw = os.path.expanduser(os.fspath(repo)) if repo else ""
-        if raw and os.path.isdir(raw):
-            add_if_primary(raw)
+        if stat.S_ISDIR(st.st_mode) and not is_link_stat(st):
+            found.setdefault(norm_path(os.path.realpath(candidate)), os.path.abspath(candidate))
 
     for root in roots:
-        raw = os.path.expanduser(os.fspath(root)) if root else ""
-        if not raw or not os.path.isdir(raw):
-            continue
-        # If the root itself is a primary repo, include it too.
+        raw = os.path.expanduser(os.fspath(root))
         add_if_primary(raw)
         try:
             with os.scandir(raw) as it:
                 entries = sorted(it, key=lambda e: e.name.lower())
-        except OSError:
-            continue
+        except OSError as exc:
+            raise GitError(f"could not read {raw}: {exc.strerror}") from exc
         for entry in entries:
-            if entry.name.startswith(".wt") or entry.name.startswith("..wt"):
+            if entry.name.startswith((".wt", "..wt")):
                 continue
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
-                continue
-            add_if_primary(entry.path)
-
-    return found
+            if stat.S_ISDIR(st.st_mode) and not is_link_stat(st):
+                add_if_primary(entry.path)
+    return list(found.values())

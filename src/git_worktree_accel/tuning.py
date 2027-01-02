@@ -1,4 +1,4 @@
-"""Audit and apply safe Windows NTFS Git tuning and print-only Defender previews."""
+"""Report Git settings that affect speed on Windows, and print the commands to change them."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .git_ops import resolve_git_common_dir, run_git
+from .git_ops import GitError, resolve_git_common_dir, run_git
+from .shell import git_command
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,6 @@ class SettingAudit:
     key: str
     recommended: str
     effective_value: str | None
-    local_value: str | None
     compliant: bool
     description: str
 
@@ -112,30 +112,13 @@ class SettingAudit:
 @dataclass
 class RepoAuditReport:
     repo: str
-    status: str  # "tuned" | "needs_tuning" | "skipped_absent" | "error"
-    git_common_dir: str | None = None
-    matched_count: int = 0
-    total_settings: int = 0
+    status: str  # "tuned" | "needs_tuning" | "error"
     settings: list[SettingAudit] = field(default_factory=list)
     commit_graph_exists: bool = False
     pack_count: int = 0
     multi_pack_index_exists: bool = False
+    commands: list[str] = field(default_factory=list)
     error: str | None = None
-
-
-@dataclass
-class RepoApplyReport:
-    repo: str
-    status: str  # "ok" | "dry_run" | "skipped_absent" | "error"
-    dry_run: bool = False
-    changes: dict[str, dict[str, str | None]] = field(default_factory=dict)
-    config: dict[str, str | None] = field(default_factory=dict)
-    commit_graph_action: str = "skipped"
-    commit_graph_exists: bool = False
-    pack_count: int = 0
-    multi_pack_index_action: str = "skipped"
-    multi_pack_index_exists: bool = False
-    errors: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -148,250 +131,54 @@ class DefenderPreview:
     note: str
 
 
-def active_profile(*, include_fsmonitor: bool = True) -> tuple[TuningSetting, ...]:
-    """Return the active tuning settings tuple."""
-    if include_fsmonitor:
-        return TUNING_PROFILE
-    return tuple(s for s in TUNING_PROFILE if not s.optional_fsmonitor)
-
-
-def _normalize_git_value(value: str | None) -> str | None:
+def _normalize(value: str | None) -> str | None:
     if value is None:
         return None
-    cleaned = value.strip().lower()
-    if cleaned in ("yes", "on"):
-        return "true"
-    if cleaned in ("no", "off"):
-        return "false"
-    return cleaned
+    lowered = value.strip().lower()
+    return {"yes": "true", "on": "true", "": "true", "no": "false", "off": "false"}.get(lowered, lowered)
 
 
-def _values_match(actual: str | None, recommended: str) -> bool:
-    norm_actual = _normalize_git_value(actual)
-    norm_rec = _normalize_git_value(recommended)
-    if norm_actual is None or norm_rec is None:
-        return False
-    if norm_actual == norm_rec:
-        return True
-    # index.threads=0 and index.threads=true both auto-detect CPU count in Git.
-    if norm_rec == "true" and norm_actual == "0":
-        return False
-    return False
+def _inspect_object_indexes(common_dir: Path) -> tuple[bool, int, bool]:
+    info = common_dir / "objects" / "info"
+    pack_dir = common_dir / "objects" / "pack"
+    has_graph = (info / "commit-graph").is_file() or (info / "commit-graphs" / "commit-graph-chain").is_file()
+    packs = sum(1 for _ in pack_dir.glob("*.pack"))
+    return has_graph, packs, (pack_dir / "multi-pack-index").is_file()
 
 
-def _read_config_value(
-    repo_path: str | os.PathLike[str],
-    key: str,
-    *,
-    local_only: bool = False,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> str | None:
-    args = ["config"]
-    if local_only:
-        args.append("--local")
-    args.extend(["--get", key])
-    res = run_git(
-        repo_path,
-        args,
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if res.returncode != 0:
-        return None
-    return res.stdout.strip()
-
-
-def _inspect_object_indexes(git_common_dir: Path) -> tuple[bool, int, bool]:
-    cg_single = (git_common_dir / "objects" / "info" / "commit-graph").is_file()
-    cg_chain = (git_common_dir / "objects" / "info" / "commit-graphs" / "commit-graph-chain").is_file()
-    pack_dir = git_common_dir / "objects" / "pack"
-    pack_count = 0
-    if pack_dir.is_dir():
-        pack_count = sum(1 for entry in pack_dir.iterdir() if entry.is_file() and entry.suffix == ".pack")
-    midx_exists = (pack_dir / "multi-pack-index").is_file()
-    return (cg_single or cg_chain), pack_count, midx_exists
-
-
-def audit_repo(
-    repo_path: str | os.PathLike[str],
-    *,
-    include_fsmonitor: bool = True,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> RepoAuditReport:
-    """Inspect a repository's NTFS Git tuning settings without modifying anything."""
-    repo_str = os.path.abspath(os.fspath(repo_path))
-    if not os.path.exists(repo_str):
-        return RepoAuditReport(repo=repo_str, status="skipped_absent")
-
-    common_dir = resolve_git_common_dir(repo_str, git_exe=git_exe, env=env)
-    if common_dir is None:
-        return RepoAuditReport(
-            repo=repo_str,
-            status="error",
-            error="not_a_git_repository",
-        )
-
-    profile = active_profile(include_fsmonitor=include_fsmonitor)
-    audits: list[SettingAudit] = []
-    matched = 0
-    for setting in profile:
-        effective = _read_config_value(repo_str, setting.key, local_only=False, git_exe=git_exe, env=env)
-        local_val = _read_config_value(repo_str, setting.key, local_only=True, git_exe=git_exe, env=env)
-        ok = _values_match(effective, setting.recommended)
-        if ok:
-            matched += 1
-        audits.append(
-            SettingAudit(
-                key=setting.key,
-                recommended=setting.recommended,
-                effective_value=effective,
-                local_value=local_val,
-                compliant=ok,
-                description=setting.description,
+def audit_repo(repo_path: str | os.PathLike[str], *, include_fsmonitor: bool = True) -> RepoAuditReport:
+    """Compare a repository's settings with the recommended ones. Changes nothing."""
+    repo = os.path.abspath(os.fspath(repo_path))
+    settings: list[SettingAudit] = []
+    try:
+        common_dir = resolve_git_common_dir(repo)
+        for item in TUNING_PROFILE:
+            if item.optional_fsmonitor and not include_fsmonitor:
+                continue
+            res = run_git(repo, ["config", "--null", "--get", item.key], ok=(0, 1))
+            value = res.stdout.split("\0")[0] if res.returncode == 0 else None
+            settings.append(
+                SettingAudit(item.key, item.recommended, value, _normalize(value) == item.recommended, item.description)
             )
-        )
+        has_graph, packs, has_midx = _inspect_object_indexes(common_dir)
+    except (GitError, OSError) as exc:
+        return RepoAuditReport(repo=repo, status="error", error=str(exc))
 
-    cg_exists, pack_count, midx_exists = _inspect_object_indexes(common_dir)
-    needs_midx = pack_count > 0 and not midx_exists
-    status = "tuned" if (matched == len(profile) and not needs_midx) else "needs_tuning"
-
+    commands = [
+        git_command(repo, ["config", "--local", s.key, s.recommended]) for s in settings if not s.compliant
+    ]
+    if not has_graph:
+        commands.append(git_command(repo, ["commit-graph", "write", "--reachable", "--changed-paths"]))
+    if packs and not has_midx:
+        commands.append(git_command(repo, ["multi-pack-index", "write"]))
     return RepoAuditReport(
-        repo=repo_str,
-        status=status,
-        git_common_dir=str(common_dir),
-        matched_count=matched,
-        total_settings=len(profile),
-        settings=audits,
-        commit_graph_exists=cg_exists,
-        pack_count=pack_count,
-        multi_pack_index_exists=midx_exists,
-    )
-
-
-def apply_repo(
-    repo_path: str | os.PathLike[str],
-    *,
-    dry_run: bool = False,
-    include_fsmonitor: bool = True,
-    write_commit_graph: bool = True,
-    write_midx: bool = True,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> RepoApplyReport:
-    """Apply safe, repo-local NTFS Git tuning without touching working-tree files."""
-    repo_str = os.path.abspath(os.fspath(repo_path))
-    if not os.path.exists(repo_str):
-        return RepoApplyReport(repo=repo_str, status="skipped_absent", dry_run=dry_run)
-
-    common_dir = resolve_git_common_dir(repo_str, git_exe=git_exe, env=env)
-    if common_dir is None:
-        return RepoApplyReport(
-            repo=repo_str,
-            status="error",
-            dry_run=dry_run,
-            errors=["not_a_git_repository"],
-        )
-
-    profile = active_profile(include_fsmonitor=include_fsmonitor)
-    changes: dict[str, dict[str, str | None]] = {}
-    readback: dict[str, str | None] = {}
-    errors: list[str] = []
-
-    for setting in profile:
-        current_local = _read_config_value(repo_str, setting.key, local_only=True, git_exe=git_exe, env=env)
-        if not _values_match(current_local, setting.recommended):
-            changes[setting.key] = {"before": current_local, "after": setting.recommended}
-            if not dry_run:
-                res = run_git(
-                    repo_str,
-                    ["config", "--local", setting.key, setting.recommended],
-                    git_exe=git_exe,
-                    env=env,
-                )
-                if res.returncode != 0:
-                    errors.append(f"config_set_failed:{setting.key}:{res.stderr.strip() or res.stdout.strip()}")
-
-        if dry_run:
-            readback[setting.key] = setting.recommended
-        else:
-            val = _read_config_value(repo_str, setting.key, local_only=True, git_exe=git_exe, env=env)
-            readback[setting.key] = val
-            if val is None:
-                errors.append(f"config_readback_missing:{setting.key}")
-
-    cg_action = "skipped_disabled"
-    if write_commit_graph:
-        rev = run_git(
-            repo_str,
-            ["rev-list", "--all", "--max-count=1"],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-        if rev.returncode == 0 and rev.stdout.strip():
-            if dry_run:
-                cg_action = "would_write"
-            else:
-                cg_res = run_git(
-                    repo_str,
-                    ["commit-graph", "write", "--reachable", "--changed-paths"],
-                    git_exe=git_exe,
-                    env=env,
-                )
-                if cg_res.returncode == 0:
-                    cg_action = "written"
-                else:
-                    cg_action = "error"
-                    errors.append(f"commit_graph_failed:{cg_res.stderr.strip() or cg_res.stdout.strip()}")
-        else:
-            cg_action = "skipped_no_commits"
-
-    _, pack_count, _ = _inspect_object_indexes(common_dir)
-    midx_action = "skipped_disabled"
-    if write_midx:
-        if pack_count > 0:
-            if dry_run:
-                midx_action = "would_write"
-            else:
-                midx_res = run_git(
-                    repo_str,
-                    ["multi-pack-index", "write"],
-                    git_exe=git_exe,
-                    env=env,
-                )
-                if midx_res.returncode == 0:
-                    midx_action = "written"
-                else:
-                    midx_action = "error"
-                    errors.append(f"multi_pack_index_failed:{midx_res.stderr.strip() or midx_res.stdout.strip()}")
-        else:
-            midx_action = "skipped_no_packs"
-
-    cg_exists, pack_count_after, midx_exists = _inspect_object_indexes(common_dir)
-    if errors:
-        status = "error"
-    elif dry_run:
-        status = "dry_run"
-    else:
-        status = "ok"
-
-    return RepoApplyReport(
-        repo=repo_str,
-        status=status,
-        dry_run=dry_run,
-        changes=changes,
-        config=readback,
-        commit_graph_action=cg_action,
-        commit_graph_exists=cg_exists,
-        pack_count=pack_count_after,
-        multi_pack_index_action=midx_action,
-        multi_pack_index_exists=midx_exists,
-        errors=errors,
+        repo=repo,
+        status="needs_tuning" if commands else "tuned",
+        settings=settings,
+        commit_graph_exists=has_graph,
+        pack_count=packs,
+        multi_pack_index_exists=has_midx,
+        commands=commands,
     )
 
 
@@ -442,61 +229,23 @@ def build_defender_commands(
     )
 
 
-def format_audit_text(
-    reports: Sequence[RepoAuditReport],
-    defender: DefenderPreview | None = None,
-) -> str:
-    lines: list[str] = []
+def format_audit_text(reports: Sequence[RepoAuditReport], defender: DefenderPreview | None = None) -> str:
+    lines = ["Git settings report (nothing was changed)"]
     for rep in reports:
-        lines.append(f"Repository: {rep.repo}")
-        lines.append(f"  Status: {rep.status} ({rep.matched_count}/{rep.total_settings} settings compliant)")
+        lines += ["", f"Repository: {rep.repo}"]
         if rep.error:
             lines.append(f"  Error: {rep.error}")
             continue
-        if rep.status == "skipped_absent":
-            continue
-        lines.append(
-            f"  Indexes: commit-graph={'yes' if rep.commit_graph_exists else 'no'}, "
-            f"packs={rep.pack_count}, multi-pack-index={'yes' if rep.multi_pack_index_exists else 'no'}"
-        )
+        matched = sum(s.compliant for s in rep.settings)
+        lines.append(f"  {matched} of {len(rep.settings)} settings match")
         for item in rep.settings:
-            marker = "[OK]  " if item.compliant else "[DRIFT]"
-            actual = item.effective_value if item.effective_value is not None else "<unset>"
+            marker = "[OK]   " if item.compliant else "[DRIFT]"
+            actual = "<unset>" if item.effective_value is None else item.effective_value
             lines.append(f"    {marker} {item.key} = {actual} (recommended: {item.recommended})")
+        if rep.commands:
+            lines.append("  To change them yourself:")
+            lines += [f"    {cmd}" for cmd in rep.commands]
     if defender is not None:
-        lines.append("")
-        lines.append("Windows Defender Exclusion Preview (print-only, not executed):")
-        lines.append(f"  Note: {defender.note}")
-        for cmd in defender.commands:
-            lines.append(f"  {cmd}")
-    return "\n".join(lines)
-
-
-def format_apply_text(
-    reports: Sequence[RepoApplyReport],
-    defender: DefenderPreview | None = None,
-) -> str:
-    lines: list[str] = []
-    for rep in reports:
-        mode = " [dry-run]" if rep.dry_run else ""
-        lines.append(f"Repository: {rep.repo}{mode}")
-        lines.append(f"  Status: {rep.status} ({len(rep.changes)} setting(s) updated)")
-        for key, diff in rep.changes.items():
-            before = diff["before"] if diff["before"] is not None else "<unset>"
-            lines.append(f"    * {key}: {before} -> {diff['after']}")
-        if rep.status not in ("skipped_absent",):
-            lines.append(
-                f"  Indexes: commit-graph={rep.commit_graph_action} "
-                f"(exists={'yes' if rep.commit_graph_exists else 'no'}), "
-                f"multi-pack-index={rep.multi_pack_index_action} "
-                f"(packs={rep.pack_count}, exists={'yes' if rep.multi_pack_index_exists else 'no'})"
-            )
-        for err in rep.errors:
-            lines.append(f"  Error: {err}")
-    if defender is not None:
-        lines.append("")
-        lines.append("Windows Defender Exclusion Preview (print-only, not executed):")
-        lines.append(f"  Note: {defender.note}")
-        for cmd in defender.commands:
-            lines.append(f"  {cmd}")
+        lines += ["", "Windows Defender exclusions (printed only):", f"  Note: {defender.note}"]
+        lines += [f"  {cmd}" for cmd in defender.commands]
     return "\n".join(lines)

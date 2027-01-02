@@ -1,130 +1,166 @@
 # git-worktree-accel
 
-[![CI](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml/badge.svg)](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml)
+[![CI](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CaskeyCoding/git-worktree-accel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Zero-dependency Windows NTFS Git worktree accelerator, parallel-agent worktree hygiene doctor, and reproducible benchmark harness.
+If you run several coding agents (Claude Code, Codex, Cursor, Orca) in parallel Git worktrees, they leave worktrees behind, and it is hard to tell which ones still hold work. `git-worktree-accel` tells you which are safe to remove, why, and the exact Git commands to run.
 
-Built for Windows developers running parallel coding agents (Claude Code, Codex CLI, Cursor, Orca, or raw `git worktree`) where default Git settings and NTFS metadata walks turn `git status` and `git worktree add` into a bottleneck.
+**It is report-only.** It never deletes, moves or changes anything in a repository, and it has no option that does. You run the commands yourself.
 
-## Quickstart
+```console
+$ git-worktree-accel doctor .
+Git worktree report (nothing was changed; this tool never runs the commands it prints)
 
-Run directly with [`uvx`](https://docs.astral.sh/uv/) (zero runtime dependencies, Python 3.11+):
+Repository: C:\demo\shop
+  Main checkout: main, up to date, 0 changed file(s)
+  Compared with: origin/main, as of the last fetch
+  Safe to remove: 2 of 5
 
-```powershell
-uvx git-worktree-accel audit . --defender-commands
+  SAFE worktree C:/demo/claude/fix-login (claude-code)
+    branch: claude/fix-login
+    why: merged into origin/main, and nothing in the folder is unsaved
+    to remove it:
+      git -C C:/demo/shop worktree remove C:/demo/claude/fix-login
+      git -C C:/demo/shop branch -d claude/fix-login
+
+  SAFE worktree C:/demo/codex/add-search (codex)
+    branch: codex/add-search
+    why: squash-merged: every changed file is on origin/main, and nothing in the folder is unsaved (the branch is kept, because git branch -d would refuse it)
+    to remove it:
+      git -C C:/demo/shop worktree remove C:/demo/codex/add-search
+
+  KEEP worktree C:/demo/claude/new-api (claude-code)
+    branch: claude/new-api
+    why: not confirmed as merged into origin/main
+    to look closer or save work:
+      git -C C:/demo/claude/new-api status --ignored
+      git -C C:/demo/shop log --oneline refs/remotes/origin/main..refs/heads/claude/new-api
+
+  KEEP worktree C:/demo/codex/spike
+    why: commit 197b97cf070f8d38186c6b70142137eaae1314a0 is not on any branch, tag or remote branch
+    why: not confirmed as merged into origin/main
+    to look closer or save work:
+      git -C C:/demo/shop branch rescue-197b97cf070f 197b97cf070f8d38186c6b70142137eaae1314a0
+      git -C C:/demo/codex/spike status --ignored
+      git -C C:/demo/shop log --oneline refs/remotes/origin/main..197b97cf070f8d38186c6b70142137eaae1314a0
+
+  KEEP worktree C:/demo/cursor/cart (cursor)
+    branch: cursor/cart
+    why: 1 gitignored path(s) would be deleted too
+      .env
+    to look closer or save work:
+      git -C C:/demo/cursor/cart status --ignored
 ```
 
-Or install locally with `pip`:
+That is captured output from a demo repository.
 
-```powershell
-pip install git-worktree-accel
+## Quick start
+
+You need Python 3.11+ and Git. Install from GitHub (the package is not on PyPI):
+
+```sh
+pip install git+https://github.com/CaskeyCoding/git-worktree-accel
 ```
 
-### Common Commands
+Then, in any repository:
 
-```powershell
-# 1. Inspect repo-local NTFS Git settings (read-only) + preview Defender exclusions
-git-worktree-accel audit . --defender-commands
-
-# 2. Apply safe repo-local tuning, commit-graph (changed-paths), and multi-pack-index
-git-worktree-accel apply .
-
-# 3. Scan linked worktrees across parallel coding agents (read-only)
-git-worktree-accel doctor . --verbose
-
-# 4. Preview orphaned .git/worktrees metadata cleanup (dry-run by default)
-git-worktree-accel prune-orphans . --dry-run
-
-# 5. Execute safe orphan metadata pruning (never touches locked, dirty, or unmerged trees)
-git-worktree-accel prune-orphans . --apply
-
-# 6. Run a reproducible baseline-vs-tuned synthetic NTFS benchmark
-git-worktree-accel bench --files 500 --commits 15
+```sh
+git-worktree-accel doctor .
 ```
 
-## Benchmark (Windows NTFS)
+With [uv](https://docs.astral.sh/uv/) you can skip the install:
 
-Measured on Windows NTFS (`git version 2.55.0.windows.2`) with a fresh 400-file, 15-commit synthetic repository (`git-worktree-accel bench --files 400 --commits 15 --runs 5 --worktree-runs 3`, isolated from host `~/.gitconfig`):
+```sh
+uvx --from git+https://github.com/CaskeyCoding/git-worktree-accel git-worktree-accel doctor .
+```
 
-| Metric | Baseline (median) | Tuned (median) | Speedup |
-|---|---:|---:|---:|
-| `git status --porcelain` | 110.18 ms | 95.47 ms | **1.15x** |
-| `git worktree add --detach` | 573.28 ms | 736.77 ms | 0.78x* |
-| Full worktree add + remove cycle | 2,846.32 ms | 2,706.66 ms | **1.05x** |
+There are no runtime dependencies. CI runs the tests on Windows and Ubuntu with Python 3.11, 3.12 and 3.13.
 
-*\*Why `worktree add` varies on small `%TEMP%` repos:* on a 400-file synthetic tree inside an unexcluded `%TEMP%` folder, real-time Windows Defender file-create scanning and NTFS process startup dominate worktree checkout (~570-740 ms) and removal (~2 s). Git's `core.fscache`, `core.untrackedCache`, `core.preloadIndex`, commit-graph, and multi-pack-index gains scale up sharply on multi-thousand-file repositories, while pairing them with Windows Defender path/process exclusions (`--defender-commands`) removes the AV bottleneck on `git worktree add`.
+## Why it only reports
 
-Run `git-worktree-accel bench` on your own machine to reproduce these numbers on your disk and Git version (try `--files 2000` or `--with-fsmonitor` to compare on larger trees), or benchmark an existing repo non-destructively with `git-worktree-accel bench --repo <path>`.
+Version 0.1.0 could delete worktrees, and it could delete work that was not safe to delete: gitignored files such as `.env`, edits that Git hides, and commits that no branch pointed to. **If you have 0.1.0, do not run `prune-orphans --apply`.** Two attempts to fix it still missed cases, so version 0.2.0 removed deletion completely.
 
-## What `audit` & `apply` Tune
+Now Git does the removing. `git worktree remove` without `--force` refuses a worktree where it sees changed or untracked files, and `git branch -d` refuses a branch it does not see as merged. The report never suggests `--force` or `-D`.
 
-All changes are strictly **repo-local** (`git config --local`) and non-destructive:
+Options from older versions, such as `--apply`, stop with an error and do nothing.
 
-| Setting | Target | Why it matters on Windows NTFS |
+## When an entry is never called safe
+
+Each rule has a test. If a check fails or times out, the entry is kept.
+
+- **Files:** changed, staged, untracked or gitignored files, or a file on disk marked skip-worktree or assume-unchanged, because Git hides edits to those.
+- **Repositories inside it:** a nested repository, worktree or submodule at any depth, including under `node_modules`.
+- **Linked folders:** a Windows junction at any depth.
+- **Stashes:** a stash made on its branch, or an autostash. A stash that names no branch keeps every entry.
+- **Unfinished operations:** a rebase, merge, cherry-pick, revert or bisect.
+- **Commits:** a detached commit that is on no branch, tag or remote branch, or refs that exist only in that worktree.
+- **Merges that are not confirmed:** this includes a branch that was deleted on the remote, and a repository with no default branch on `origin`. Pass `--allow-local-base` to compare with local `main` or `master` instead.
+- **Moved folders:** a folder that is missing, unreadable, or belongs to another worktree.
+- **In use:** locked, on the default branch, or the folder you are in.
+
+A branch without a worktree is called safe only if its commits are on the default branch.
+
+A squash merge is recognized when the default branch has contained the exact final version of every file the branch changed. If a file was merged with other edits, the entry is kept.
+
+### What it cannot know
+
+- **Whether someone is using a worktree.** A new worktree with no commits yet counts as merged and clean. `--check-orca` keeps worktrees that are open in Orca. For other tools, run `git worktree lock <path>` while they work.
+- **What happened after the report.** Run it again just before you remove anything, and fetch first so the comparison is current.
+- **Older versions of your commits.** Commits you amended or reset away can exist only in a worktree's HEAD log, which is deleted with the worktree. The report does not check for them.
+
+## Git settings on Windows
+
+```sh
+git-worktree-accel audit .
+```
+
+`audit` compares 14 Git settings that can affect speed in large repositories and prints the `git config` commands to change them. It changes nothing. Gains were small and varied between runs when measured, so time `git status` in your own repository before and after.
+
+<details>
+<summary>The 14 settings</summary>
+
+| Setting | Value | Effect |
 |---|---|---|
-| `core.fscache` | `true` | Caches Windows NTFS `stat()` calls across directory walks |
-| `core.preloadIndex` | `true` | Parallelizes index stat refresh across worker threads |
-| `core.untrackedCache` | `true` | Caches directory mtimes to avoid full untracked scans |
-| `core.fsmonitor` | `true` | Uses Git's built-in file system monitor daemon (`--no-fsmonitor` to opt out) |
-| `feature.manyFiles` | `true` | Enables index v4 and large-working-tree optimizations |
-| `index.threads` | `true` | Auto-scales multi-threaded index loading and verification |
-| `gc.auto` | `0` | Prevents surprise blocking auto-gc during parallel agent bursts |
-| `gc.writeCommitGraph` | `true` | Keeps commit-graph fresh for fast `merge-base` and log queries |
-| `fetch.writeCommitGraph` | `true` | Refreshes commit-graph automatically on fetch |
-| `maintenance.auto` | `true` | Enables lightweight background maintenance |
-| `maintenance.gc.enabled` | `false` | Disables pruning auto-gc while parallel worktrees share `.git/objects` |
-| `maintenance.loose-objects.enabled` | `false` | Avoids pruning loose objects referenced by active worktrees |
-| `maintenance.commit-graph.enabled` | `true` | Keeps commit-graph incrementally updated |
-| `maintenance.incremental-repack.enabled` | `true` | Repacks incrementally without pruning live objects |
+| `core.fscache` | `true` | Reads and caches file metadata a directory at a time (Git for Windows) |
+| `core.preloadIndex` | `true` | Compares the index with the filesystem in parallel |
+| `core.untrackedCache` | `true` | Caches untracked-file scans, using directory mtimes |
+| `core.fsmonitor` | `true` | Runs Git's file system monitor daemon (leave out with `--no-fsmonitor`) |
+| `feature.manyFiles` | `true` | Uses index version 4 and skips the index checksum |
+| `index.threads` | `true` | Loads the index with a thread count based on the CPU |
+| `gc.auto` | `0` | Turns off automatic garbage collection |
+| `gc.writeCommitGraph` | `true` | Updates the commit-graph when `git gc` runs |
+| `fetch.writeCommitGraph` | `true` | Updates the commit-graph after a fetch that downloads a pack |
+| `maintenance.auto` | `true` | Lets Git run maintenance after some commands |
+| `maintenance.gc.enabled` | `false` | Leaves full garbage collection out of maintenance |
+| `maintenance.loose-objects.enabled` | `false` | Leaves loose-object cleanup out of maintenance |
+| `maintenance.commit-graph.enabled` | `true` | Updates the commit-graph during maintenance |
+| `maintenance.incremental-repack.enabled` | `true` | Repacks small packs during maintenance |
 
-`apply` also builds the changed-path commit-graph (`git commit-graph write --reachable --changed-paths`) when commits exist and writes the multi-pack-index (`git multi-pack-index write`) when `.pack` files exist.
+The effects are from Git's own documentation. Because of `feature.manyFiles`, Git older than 2.13 cannot read the index, and `git fsck` before 2.40 reports it as corrupted. To undo a setting, run `git config --local --unset <key>`.
 
-## Windows Defender Exclusion Preview (Print-Only)
+</details>
 
-Real-time antivirus scanning is often the single biggest contributor to Windows `git worktree add` latency. Passing `--defender-commands` to `audit` or `apply` prints copy-pasteable PowerShell commands for you to review and run manually in an elevated prompt:
+`--defender-commands` also prints Windows Defender exclusion commands for you to review. An exclusion means Defender stops scanning that path, so use it only for code you trust.
 
-```powershell
-git-worktree-accel audit C:\code\my-repo --defender-commands
+## Options
+
+- `--json` prints JSON.
+- `--root <dir>` reports on every repository in a folder. You can also pass several paths.
+- `--git-timeout <seconds>` sets the limit for each Git command. The default is 30.
+
+Run `git-worktree-accel <command> --help` for the rest. `prune-orphans` still works and prints the same report as `doctor`.
+
+The exit status is 0 when the report is complete, 1 when a check could not finish, and 2 for a removed or unknown option.
+
+## Development
+
+```sh
+pip install -e ".[dev]"
+python -m pytest -q
 ```
 
-```powershell
-Add-MpPreference -ExclusionPath 'C:\code\my-repo'
-Add-MpPreference -ExclusionProcess 'git.exe'
-Add-MpPreference -ExclusionProcess 'git-remote-https.exe'
-Add-MpPreference -ExclusionProcess 'ssh.exe'
-```
-
-`git-worktree-accel` **never** elevates privileges, **never** calls `Add-MpPreference`, and **never** modifies Windows Defender automatically.
-
-## Parallel-Agent Worktree Hygiene (`doctor` & `prune-orphans`)
-
-Parallel coding agents leave behind stale worktrees, detached heads, and orphaned `.git/worktrees/*` admin entries after crashes or interrupted runs.
-
-- `doctor` is **strictly read-only** and classifies every linked worktree (`protected`, `dirty`, `unmerged`, `detached`, `prunable`, `removable`), annotates likely agent sources (`claude-code`, `codex`, `cursor`, `orca`, `git-worktree`), and inspects `.git/worktrees/` directly for locked and orphaned entries.
-- `prune-orphans` is **dry-run by default**. Pass `--apply` to run `git worktree prune` for missing/orphaned metadata. Clean, verified-merged worktrees are only removed if you explicitly pass **both** `--apply --remove-merged`.
-
-## Safety Guarantees
-
-- **Zero destructive Git commands** in tuning or diagnostics: never calls `git reset`, `git clean`, `git checkout`, `git branch -D`, or `git worktree remove --force`.
-- **Byte-for-byte preservation** of dirty working trees, staged changes, untracked files, and stashes during `audit` and `apply`.
-- **Fail-closed hygiene protection**:
-  - Primary checkouts, `main`/`master`/default branches, bare worktrees, and locked worktrees are always protected.
-  - Dirty worktrees, unmerged branches, and unmerged detached HEADs are never removed.
-  - Repos without an `origin/<default>` ref fail closed unless `--allow-local-base` is explicitly passed.
-  - Worktrees containing gitignored junctions/symlinks (e.g., shared `node_modules` junctions) or nested `.git` checkouts are automatically protected.
-  - Optional live Orca session checks (`--check-orca`) fail closed if the query cannot complete.
-- **No silent privilege escalation**: Defender commands are strictly print-only.
-
-## Optional PowerShell Wrapper
-
-If you prefer a standalone PowerShell script on Windows without installing Python:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Invoke-GitWorktreeAccel.ps1 -Repos C:\code\my-repo -AuditOnly -DefenderCommands
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Invoke-GitWorktreeAccel.ps1 -Repos C:\code\my-repo -Benchmark -ReceiptPath receipt.json
-```
+`tests/test_report_only.py` runs every command and option against a repository and checks that no file, ref, stash or worktree changed. `tests/test_safety_rules.py` has the tests for the rules above. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-MIT License — Copyright (c) 2026 Eric Caskey. See [LICENSE](LICENSE).
+MIT, copyright (c) 2026 Eric Caskey. See [LICENSE](LICENSE).

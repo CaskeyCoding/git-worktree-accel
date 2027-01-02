@@ -1,1133 +1,673 @@
-"""Parallel-agent Git worktree hygiene scanner (doctor) and safe orphan pruner."""
+"""Judge which worktrees and branches are safe to remove, and print the commands.
+
+This module never changes a repository. Every check adds a reason to keep an
+entry, and an entry is called safe only if every check ran and found none.
+"""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-import json
+from datetime import datetime
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
-import subprocess
-from typing import Iterable, Sequence
+from typing import Callable, Sequence
 
-from .git_ops import is_link_stat, norm_path, resolve_git_common_dir, run_git
+from .agents import infer_agent_hint
+from .git_ops import GitError, is_link_stat, norm_path, resolve_git_common_dir, run_git, filter_overrides
+from .shell import git_command
 
 DEFAULT_STALE_DAYS = 14.0
 DEFAULT_WORKERS = 8
-IGNORED_SCAN_MAX_DEPTH = 3
-IGNORED_SCAN_MAX_DIRS = 20000
+PATHS_SHOWN = 10
 
-MERGE_REASONS = (
-    "ancestor",
-    "squash_tree_noop",
-    "detached_ancestor",
-)
-
-ACTIVE_ORCA_AGENT_STATES = frozenset({
-    "working",
-    "running",
-    "waiting",
-    "active",
-    "starting",
-    "blocked",
-})
-
-INACTIVE_ORCA_STATUSES = frozenset({
-    "",
-    "inactive",
-    "archived",
-    "closed",
-})
+# Files in a worktree's private Git folder that exist only during an operation.
+OPERATION_FILES = {
+    "rebase-merge": "rebase",
+    "rebase-apply": "rebase or am",
+    "MERGE_HEAD": "merge",
+    "CHERRY_PICK_HEAD": "cherry-pick",
+    "REVERT_HEAD": "revert",
+    "BISECT_LOG": "bisect",
+    "BISECT_START": "bisect",
+    "sequencer": "cherry-pick or revert",
+}
+AUTOSTASH_FILES = ("MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash")
 
 
 @dataclass
-class WorktreeEntry:
-    path: str
-    head: str = ""
-    branch: str | None = None
-    detached: bool = False
-    bare: bool = False
-    locked: bool = False
-    locked_reason: str = ""
-    prunable: bool = False
-    prunable_reason: str = ""
-    is_primary: bool = False
-    agent_hint: str = "git-worktree"
-    dirty_count: int | None = None
-    merged_into_base: bool | None = None
-    merge_reason: str | None = None
-    agent_active: bool = False
-    removable: bool = False
-    category: str = ""
-    reason: str = ""
+class Blocker:
+    """One reason not to call an entry safe."""
+
+    code: str
+    text: str
+    paths: list[str] = field(default_factory=list)
 
 
 @dataclass
-class AdminWorktreeEntry:
-    name: str
-    admin_path: str
-    gitdir_target: str | None = None
-    locked: bool = False
-    locked_reason: str = ""
-    orphan: bool = False
+class Entry:
+    kind: str  # "worktree" | "branch"
+    path: str | None
+    branch: str | None
+    head: str
+    agent_hint: str = ""
+    locked: str | None = None
+    safe: bool = False
     reason: str = ""
+    blockers: list[Blocker] = field(default_factory=list)
+    commands: list[str] = field(default_factory=list)  # removes if safe, otherwise only inspects or saves
+    git_dir: str | None = field(default=None, repr=False)
+    merged_as: str | None = None  # "ancestor" | "landed"
+    upstream_gone: bool = False
 
 
 @dataclass
 class PrimaryStatus:
     path: str
     branch: str
-    default_branch: str | None
-    base_ref: str | None
-    head_date: str | None
-    base_date: str | None
-    behind: int | None
-    ahead: int | None
-    dirty_count: int | None
-    head_lag_days: float | None
-    is_stale: bool
+    behind: int | None = None
+    ahead: int | None = None
+    changed_files: int | None = None
     stale_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass
-class RepoHygieneReport:
-    name: str
+class RepoReport:
     path: str
-    primary: PrimaryStatus
-    total_worktrees: int
-    linked_worktrees: int
-    prunable: int
-    locked: int
-    removable: int
-    protected: int
-    dirty: int
-    detached: int
-    unmerged: int
-    agent_active: int
-    orphan_admin_entries: int = 0
-    removable_by_reason: dict[str, int] = field(default_factory=lambda: {r: 0 for r in MERGE_REASONS})
-    worktrees: list[WorktreeEntry] = field(default_factory=list)
-    admin_entries: list[AdminWorktreeEntry] = field(default_factory=list)
+    compared_with: str | None = None
+    primary: PrimaryStatus | None = None
+    entries: list[Entry] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
 @dataclass
-class PruneAction:
-    kind: str  # "prune_metadata" | "remove_worktree"
-    target: str
-    reason: str
-    executed: bool = False
-    status: str = "planned"  # "planned" | "done" | "skipped" | "error"
-    detail: str = ""
+class Context:
+    """What every check needs to know about the repository."""
 
-
-@dataclass
-class RepoPruneReport:
     repo: str
-    dry_run: bool
-    remove_merged: bool
-    actions: list[PruneAction] = field(default_factory=list)
-    protected_locked: list[str] = field(default_factory=list)
-    skipped_active_or_dirty: list[str] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
+    common_dir: Path
+    default_branch: str | None
+    base_ref: str | None
+    stashes: list[str]
+    active_paths: dict[str, str]
+    active_error: str | None
+    busy_branches: dict[str, str]
+    unsupported: str | None = None
+
+    @property
+    def base_label(self) -> str:
+        return re.sub(r"^refs/(remotes|heads)/", "", self.base_ref or "")
 
 
-def infer_agent_hint(worktree_path: str, branch: str | None = None) -> str:
-    """Infer which coding-agent tool likely created a linked worktree."""
-    parts = [p.lower() for p in re.split(r"[\\/]+", os.path.normpath(worktree_path)) if p]
-    joined = "/" + "/".join(parts) + "/"
-    branch_low = (branch or "").lower()
-
-    if "/.claude/worktrees/" in joined or branch_low.startswith("claude/"):
-        return "claude-code"
-    if "/.codex/worktrees/" in joined or "/codex/worktrees/" in joined or branch_low.startswith("codex/"):
-        return "codex"
-    if "/.cursor/worktrees/" in joined or branch_low.startswith("cursor/"):
-        return "cursor"
-    if "/.orca/" in joined or "/orca/workspaces/" in joined or branch_low.startswith("orca/"):
-        return "orca"
-    return "git-worktree"
+# --- reading the repository -------------------------------------------------
 
 
-def is_parent_of_any(parent_path: str, candidate_paths: Iterable[str]) -> bool:
-    """Return True if parent_path strictly contains another path in candidate_paths."""
-    parent_norm = norm_path(parent_path)
-    for other in candidate_paths:
-        if not other:
-            continue
-        other_norm = norm_path(other)
-        if other_norm == parent_norm:
-            continue
-        try:
-            if os.path.commonpath([parent_norm, other_norm]) == parent_norm:
-                return True
-        except ValueError:
-            continue
-    return False
+def _ref_exists(repo: str, ref: str) -> bool:
+    return run_git(repo, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], ok=(0, 1)).returncode == 0
 
 
-def parse_worktree_porcelain(output: str) -> list[WorktreeEntry]:
-    """Parse ``git worktree list --porcelain`` output into WorktreeEntry records."""
-    entries: list[WorktreeEntry] = []
-    current: WorktreeEntry | None = None
-
-    for raw_line in output.splitlines():
-        line = raw_line.rstrip("\r\n")
-        if not line:
-            if current is not None:
-                entries.append(current)
-                current = None
-            continue
-        if line.startswith("worktree "):
-            if current is not None:
-                entries.append(current)
-            current = WorktreeEntry(path=line[len("worktree "):])
-        elif current is None:
-            continue
-        elif line.startswith("HEAD "):
-            current.head = line[len("HEAD "):].strip()
-        elif line.startswith("branch "):
-            ref = line[len("branch "):].strip()
-            current.branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
-        elif line == "detached":
-            current.detached = True
-        elif line == "bare":
-            current.bare = True
-        elif line == "locked":
-            current.locked = True
-        elif line.startswith("locked "):
-            current.locked = True
-            current.locked_reason = line[len("locked "):].strip()
-        elif line == "prunable":
-            current.prunable = True
-        elif line.startswith("prunable "):
-            current.prunable = True
-            current.prunable_reason = line[len("prunable "):].strip()
-
-    if current is not None:
-        entries.append(current)
-    return entries
-
-
-def scan_admin_worktrees(
-    repo_path: str | os.PathLike[str],
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> list[AdminWorktreeEntry]:
-    """Inspect ``<git-common-dir>/worktrees`` directly for locked or orphaned metadata."""
-    common_dir = resolve_git_common_dir(repo_path, git_exe=git_exe, env=env)
-    if common_dir is None:
-        return []
-    wt_admin_root = common_dir / "worktrees"
-    if not wt_admin_root.is_dir():
-        return []
-
-    results: list[AdminWorktreeEntry] = []
-    for entry in sorted(wt_admin_root.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_dir():
-            continue
-        locked_file = entry / "locked"
-        locked = locked_file.exists()
-        locked_reason = ""
-        if locked:
-            try:
-                locked_reason = locked_file.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                locked_reason = ""
-
-        gitdir_file = entry / "gitdir"
-        gitdir_target: str | None = None
-        orphan = False
-        reason = "ok"
-        if not gitdir_file.is_file():
-            orphan = True
-            reason = "missing-gitdir-file"
-        else:
-            try:
-                raw_target = gitdir_file.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                raw_target = ""
-            if not raw_target:
-                orphan = True
-                reason = "empty-gitdir-file"
-            else:
-                target_path = Path(raw_target)
-                if not target_path.is_absolute():
-                    target_path = (entry / target_path).resolve()
-                gitdir_target = str(target_path)
-                # gitdir points to `<worktree>/.git`
-                wt_dir = target_path.parent
-                if not wt_dir.is_dir():
-                    orphan = True
-                    reason = "missing-worktree-dir"
-                elif not target_path.exists():
-                    orphan = True
-                    reason = "missing-worktree-git-pointer"
-
-        results.append(
-            AdminWorktreeEntry(
-                name=entry.name,
-                admin_path=str(entry),
-                gitdir_target=gitdir_target,
-                locked=locked,
-                locked_reason=locked_reason,
-                orphan=orphan,
-                reason=reason,
-            )
-        )
-    return results
-
-
-def parse_orca_active_worktrees(payload: dict) -> dict[str, str]:
-    """Extract normalized active worktree paths from ``orca worktree ps --json``."""
-    result = payload.get("result") if isinstance(payload, dict) else None
-    rows = result.get("worktrees") if isinstance(result, dict) else None
-    if not isinstance(rows, list):
-        return {}
-
-    active: dict[str, str] = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        raw_path = row.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            continue
-        if row.get("isArchived"):
-            continue
-        reasons: list[str] = []
-        status = str(row.get("status") or "").strip().lower()
-        if status not in INACTIVE_ORCA_STATUSES:
-            reasons.append(f"status={status}")
-        if row.get("isActive"):
-            reasons.append("active")
-        if row.get("isPinned"):
-            reasons.append("pinned")
-        terms = row.get("liveTerminalCount") or 0
-        if isinstance(terms, int) and terms > 0:
-            reasons.append(f"terms={terms}")
-        agents = row.get("agents") or []
-        if isinstance(agents, list):
-            live_states = sorted({
-                str(a.get("state") or "").strip().lower()
-                for a in agents
-                if isinstance(a, dict)
-                and str(a.get("state") or "").strip().lower() in ACTIVE_ORCA_AGENT_STATES
-            })
-            if live_states:
-                reasons.append("agents=" + ",".join(live_states))
-        if reasons:
-            key = norm_path(raw_path)
-            label = "orca:" + ",".join(reasons)
-            if key in active:
-                if label not in active[key]:
-                    active[key] = active[key] + ";" + label
-            else:
-                active[key] = label
-    return active
-
-
-def load_orca_active_paths(timeout: float = 20.0) -> tuple[dict[str, str], str]:
-    """Optionally query ``orca worktree ps --json`` (read-only) for live sessions."""
-    env_orca = os.environ.get("ORCA_CLI_COMMAND")
-    orca_exe = env_orca if env_orca and os.path.isfile(env_orca) else shutil.which("orca")
-    if not orca_exe:
-        return {}, "unavailable (orca CLI not on PATH)"
-    try:
-        proc = subprocess.run(
-            [orca_exe, "worktree", "ps", "--json", "--limit", "2000"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            shell=False,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {}, f"unavailable ({exc})"
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        detail = err[0] if err else f"exit {proc.returncode}"
-        return {}, f"unavailable ({detail})"
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        return {}, f"unavailable (invalid JSON: {exc})"
-    result = payload.get("result") if isinstance(payload, dict) else None
-    if not isinstance(result, dict) or not isinstance(result.get("worktrees"), list):
-        return {}, "unavailable (unexpected JSON shape)"
-    active = parse_orca_active_worktrees(payload)
-    return active, f"available ({len(active)} active path(s))"
-
-
-def detect_default_ref(
-    repo_path: str,
-    *,
-    allow_local_base: bool = False,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> tuple[str | None, str | None]:
-    """Return ``(default_branch, base_ref)`` using local git refs only."""
-    res = run_git(
-        repo_path,
-        ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if res.returncode == 0:
-        ref = res.stdout.strip()
-        prefix = "refs/remotes/origin/"
-        if ref.startswith(prefix):
-            branch = ref[len(prefix):]
-            verify = run_git(
-                repo_path,
-                ["rev-parse", "--verify", "--quiet", ref],
-                git_exe=git_exe,
-                no_optional_locks=True,
-                read_only=True,
-                env=env,
-            )
-            if verify.returncode == 0:
-                return branch, f"origin/{branch}"
-
+def detect_base_ref(repo: str, *, allow_local_base: bool = False) -> tuple[str | None, str | None]:
+    """Return ``(default_branch, full_ref)`` from refs already in the repository."""
+    prefix = "refs/remotes/origin/"
+    res = run_git(repo, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", f"{prefix}HEAD"], ok=(0, 1))
+    target = res.stdout.strip()
+    candidates = [target[len(prefix):]] if target.startswith(prefix) and target != f"{prefix}HEAD" else []
+    candidates += ["main", "master"]
+    for branch in candidates:
+        if _ref_exists(repo, prefix + branch):
+            return branch, prefix + branch
     for branch in ("main", "master"):
-        ref = f"refs/remotes/origin/{branch}"
-        verify = run_git(
-            repo_path,
-            ["rev-parse", "--verify", "--quiet", ref],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-        if verify.returncode == 0:
-            return branch, f"origin/{branch}"
-
-    for branch in ("main", "master"):
-        ref = f"refs/heads/{branch}"
-        verify = run_git(
-            repo_path,
-            ["rev-parse", "--verify", "--quiet", ref],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-        if verify.returncode == 0:
-            return branch, (branch if allow_local_base else None)
-
+        if _ref_exists(repo, f"refs/heads/{branch}"):
+            return branch, (f"refs/heads/{branch}" if allow_local_base else None)
     return None, None
 
 
-def _parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
+def list_worktrees(repo: str) -> list[dict[str, str]]:
+    """Return ``git worktree list`` records. The first is always the main checkout."""
+    out = run_git(repo, ["worktree", "list", "--porcelain", "-z"]).stdout
+    records = []
+    for block in out.split("\0\0"):
+        fields = [line.partition(" ") for line in block.split("\0") if line]
+        if fields:
+            records.append({key: value for key, _, value in fields})
+    return records
+
+
+def _list_stashes(repo: str) -> list[str]:
+    if not run_git(repo, ["for-each-ref", "--format=%(refname)", "refs/stash"]).stdout.strip():
+        return []
+    args = ["log", "--walk-reflogs", "-z", "--format=%gs", "--no-show-signature", "refs/stash", "--"]
+    return [line for line in run_git(repo, args).stdout.split("\0") if line]
+
+
+def _read_text(path: Path) -> str:
+    """Return a small Git state file's text, or an empty string if it does not exist."""
     try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+        return path.read_text(encoding="utf-8", errors="surrogateescape").strip()
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
 
 
-def _get_commit_iso_date(
-    repo_path: str,
-    ref: str,
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> str | None:
+def _private_git_dirs(common_dir: Path) -> list[Path]:
+    root = common_dir / "worktrees"
+    return [common_dir, *(sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else [])]
+
+
+def _find_busy_branches(common_dir: Path) -> dict[str, str]:
+    """Map each branch that an unfinished rebase or bisect will return to, to that operation."""
+    busy: dict[str, str] = {}
+    for git_dir in _private_git_dirs(common_dir):
+        for name in ("rebase-merge", "rebase-apply"):
+            text = _read_text(git_dir / name / "head-name") + "\n" + _read_text(git_dir / name / "update-refs")
+            for ref in re.findall(r"^refs/heads/(.+)$", text, re.MULTILINE):
+                busy[ref] = "rebase"
+        start = _read_text(git_dir / "BISECT_START")
+        if start:
+            busy[start] = "bisect"
+    return busy
+
+
+# --- checks -----------------------------------------------------------------
+# Each takes (context, entry) and returns reasons to keep the entry. A check
+# that cannot finish raises, and the caller records that as a reason too.
+
+CheckResult = list[Blocker]
+
+
+def check_location(ctx: Context, entry: Entry) -> CheckResult:
+    """The folder, Git's entry for it, and Git's view of it must all agree."""
+    assert entry.path is not None
+    try:
+        os.scandir(entry.path).close()
+    except FileNotFoundError:
+        return [Blocker("moved-or-missing", "the folder is not there; it may have been moved or deleted by hand")]
+    except OSError as exc:
+        return [Blocker("moved-or-missing", f"the folder cannot be read: {exc.strerror}")]
+    try:
+        out = run_git(
+            entry.path,
+            ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"],
+        ).stdout.splitlines()
+    except GitError as exc:
+        return [Blocker("moved-or-missing", f"the folder is not a working worktree: {exc}")]
+    if len(out) == 3:
+        git_dir, common_dir, top = out
+        points_back = _read_text(Path(git_dir) / "gitdir")
+        if points_back and not os.path.isabs(points_back):
+            points_back = os.path.join(git_dir, points_back)
+        if (
+            points_back
+            and os.path.realpath(common_dir) == os.path.realpath(ctx.common_dir)
+            and norm_path(os.path.realpath(top)) == norm_path(os.path.realpath(entry.path))
+            and norm_path(os.path.realpath(os.path.dirname(points_back))) == norm_path(os.path.realpath(entry.path))
+            and os.path.realpath(git_dir) != os.path.realpath(common_dir)
+        ):
+            entry.git_dir = git_dir
+            return []
+    return [Blocker("moved-or-missing", "the folder belongs to a different worktree or repository")]
+
+
+def check_lock(ctx: Context, entry: Entry) -> CheckResult:
+    if entry.locked is None:
+        return []
+    return [Blocker("locked", f"locked: {entry.locked}" if entry.locked else "locked")]
+
+
+def check_files(ctx: Context, entry: Entry) -> CheckResult:
+    """Look for changes, untracked files, ignored files, and edits that Git hides."""
+    assert entry.path is not None
     res = run_git(
-        repo_path,
-        ["log", "-1", "--format=%cI", ref],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
+        entry.path,
+        ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal", "--ignore-submodules=all"],
+        config=filter_overrides(entry.path),
     )
-    if res.returncode != 0:
-        return None
-    return res.stdout.strip() or None
-
-
-def get_dirty_count(
-    worktree_path: str,
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> int | None:
-    try:
-        res = run_git(
-            worktree_path,
-            ["status", "--porcelain"],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode != 0:
-        return None
-    return sum(1 for line in res.stdout.splitlines() if line)
-
-
-def find_ignored_hazards(
-    worktree_path: str,
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> list[str]:
-    """Detect ignored junctions/symlinks or nested git repos that removal could harm."""
-    try:
-        res = run_git(
-            worktree_path,
-            ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ["ignored-scan-error"]
-    if res.returncode != 0:
-        return ["ignored-scan-error"]
-
-    hazards: list[str] = []
-    dirs_seen = 0
-
-    def walk(abs_path: str, rel: str, depth: int) -> None:
-        nonlocal dirs_seen
-        try:
-            st = os.lstat(abs_path)
-        except OSError:
-            if "ignored-scan-error" not in hazards:
-                hazards.append("ignored-scan-error")
-            return
-        if is_link_stat(st):
-            hazards.append(f"ignored-link:{rel}")
-            return
-        if not stat.S_ISDIR(st.st_mode):
-            if os.path.basename(abs_path) == ".git":
-                hazards.append(f"ignored-nested-git:{os.path.dirname(rel) or '.'}")
-            return
-        dirs_seen += 1
-        if dirs_seen > IGNORED_SCAN_MAX_DIRS:
-            if "ignored-scan-truncated" not in hazards:
-                hazards.append("ignored-scan-truncated")
-            return
-        if os.path.basename(abs_path) == ".git":
-            hazards.append(f"ignored-nested-git:{os.path.dirname(rel) or '.'}")
-            return
-        if depth >= IGNORED_SCAN_MAX_DEPTH or os.path.basename(abs_path) == "node_modules":
-            return
-        try:
-            with os.scandir(abs_path) as it:
-                children = sorted(it, key=lambda e: e.name)
-        except OSError:
-            return
-        for child in children:
-            walk(child.path, f"{rel}/{child.name}", depth + 1)
-
-    for record in res.stdout.split("\0"):
-        if not record.startswith("!! "):
+    changed: list[str] = []
+    ignored: list[str] = []
+    records = iter(res.stdout.split("\0"))
+    for record in records:
+        if not record:
             continue
-        rel = record[3:].rstrip("/")
-        if not rel:
+        code, path = record[:2], record[3:]
+        (ignored if code == "!!" else changed).append(path)
+        if "R" in code or "C" in code:
+            next(records, None)  # the old name of a renamed file
+    found = []
+    if changed:
+        found.append(Blocker("changes", f"{len(changed)} changed, staged or untracked path(s)", sorted(changed)))
+    if ignored:
+        found.append(
+            Blocker("ignored-files", f"{len(ignored)} gitignored path(s) would be deleted too", sorted(ignored))
+        )
+
+    hidden: list[str] = []
+    submodules: list[str] = []
+    for record in run_git(entry.path, ["ls-files", "-s", "-v", "-z"]).stdout.split("\0"):
+        if not record:
             continue
-        walk(os.path.join(worktree_path, *rel.split("/")), rel, 0)
-    return hazards
-
-
-def _is_ancestor(
-    repo_path: str,
-    commit_sha: str,
-    base_ref: str,
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> bool | None:
-    if not commit_sha or not base_ref:
-        return None
-    try:
-        res = run_git(
-            repo_path,
-            ["merge-base", "--is-ancestor", commit_sha, base_ref],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
+        meta, _, path = record.partition("\t")
+        tag, mode = meta.split(" ")[:2]
+        if mode == "160000":
+            submodules.append(path)
+        # "S" marks skip-worktree and a lowercase tag marks assume-unchanged. A
+        # marked file that is absent, as in a sparse checkout, has no edits.
+        elif (tag == "S" or tag.islower()) and os.path.lexists(os.path.join(entry.path, path)):
+            hidden.append(path)
+    if hidden:
+        found.append(
+            Blocker("hidden-edits", f"{len(hidden)} file(s) marked skip-worktree or assume-unchanged", hidden)
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode == 0:
-        return True
-    if res.returncode == 1:
-        return False
-    return None
+    if submodules:
+        found.append(Blocker("submodule", f"{len(submodules)} submodule(s)", submodules))
+    return found
 
 
-def _get_tree_oid(
-    repo_path: str,
-    ref: str,
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> str | None:
-    try:
-        res = run_git(
-            repo_path,
-            ["rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}"],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode != 0:
-        return None
-    return res.stdout.strip().lower() or None
+def check_nested(ctx: Context, entry: Entry) -> CheckResult:
+    """Look on disk, at every depth, for repositories and folders Git would not list."""
+    assert entry.path is not None and entry.git_dir is not None
+    nested: list[str] = []
+    linked: list[str] = []
+    root_device = os.stat(entry.path).st_dev
+    pending = [entry.path]
+    while pending:
+        folder = pending.pop()
+        names: set[str] = set()
+        with os.scandir(folder) as it:
+            for item in it:
+                name = item.name.lower()
+                names.add(name)
+                if name == ".git" and folder != entry.path:
+                    nested.append(os.path.relpath(folder, entry.path))
+                st = item.stat(follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    continue  # removing a worktree removes the link, not its target
+                if is_link_stat(st) and stat.S_ISDIR(st.st_mode):
+                    linked.append(os.path.relpath(item.path, entry.path))
+                elif stat.S_ISDIR(st.st_mode):
+                    if os.name != "nt" and st.st_dev != root_device:
+                        linked.append(os.path.relpath(item.path, entry.path))
+                    elif name != ".git":
+                        pending.append(item.path)
+        if {"head", "objects", "refs"} <= names:
+            nested.append(os.path.relpath(folder, entry.path))
+    found = []
+    if nested:
+        found.append(Blocker("nested-repository", f"{len(nested)} repository folder(s) inside it", sorted(nested)))
+    if linked:
+        found.append(Blocker("linked-folder", f"{len(linked)} junction(s) or mounted folder(s)", sorted(linked)))
+    if (Path(entry.git_dir) / "modules").exists():
+        found.append(Blocker("submodule", "it still stores a submodule's repository"))
+    return found
 
 
-def _is_squash_tree_noop(
-    repo_path: str,
-    base_ref: str,
-    head_sha: str,
-    base_tree_oid: str | None,
-    *,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> bool:
-    """Confirm that merging head_sha into base_ref is a tree no-op AND git cherry agrees."""
-    if not base_tree_oid:
-        return False
-    mb = run_git(
-        repo_path,
-        ["merge-base", head_sha, base_ref],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if mb.returncode != 0:
-        return False
-    mb_oid = mb.stdout.strip().lower()
-    if not mb_oid or mb_oid == head_sha.lower():
-        return False
+def check_operation(ctx: Context, entry: Entry) -> CheckResult:
+    if entry.kind == "branch":
+        busy = ctx.busy_branches.get(entry.branch or "")
+        return [Blocker("in-progress", f"a {busy} that involves this branch is not finished")] if busy else []
+    assert entry.git_dir is not None
+    git_dir = Path(entry.git_dir)
+    found = []
+    running = sorted({label for name, label in OPERATION_FILES.items() if os.path.lexists(git_dir / name)})
+    if running:
+        found.append(Blocker("in-progress", f"unfinished {', '.join(running)}"))
+    if any(os.path.lexists(git_dir / name) for name in AUTOSTASH_FILES):
+        found.append(Blocker("stash", "an autostash that was not applied yet"))
+    refs = git_dir / "refs"
+    if refs.is_dir() and any(p.is_file() for p in refs.rglob("*")):
+        found.append(Blocker("private-refs", "it has refs that exist only in this worktree"))
+    return found
 
-    mt = run_git(
-        repo_path,
-        ["merge-tree", "--write-tree", base_ref, head_sha],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if mt.returncode != 0:
-        return False
-    mt_lines = [ln.strip().lower() for ln in mt.stdout.splitlines() if ln.strip()]
-    if not mt_lines or mt_lines[0] != base_tree_oid.lower():
-        return False
 
-    cherry = run_git(
-        repo_path,
-        ["cherry", base_ref, head_sha],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if cherry.returncode != 0:
+def check_stash(ctx: Context, entry: Entry) -> CheckResult:
+    """Match stash entries by the branch named in their message.
+
+    One that names no branch could belong to any worktree, so it counts for all.
+    """
+    own = unknown = 0
+    for message in ctx.stashes:
+        match = re.match(r"(?:WIP on|On) ([^:]+): ", message)
+        if not match or match.group(1).startswith("("):
+            unknown += 1
+        # Some Git versions record only the part after the last slash.
+        elif entry.branch and match.group(1) in (entry.branch, entry.branch.rpartition("/")[2]):
+            own += 1
+    found = []
+    if own:
+        found.append(Blocker("stash", f"{own} stash(es) made on this branch"))
+    if unknown:
+        found.append(Blocker("stash", f"{unknown} stash(es) that name no branch, so they could belong here"))
+    return found
+
+
+def _changed_files(raw: str) -> set[tuple[str, str, str]]:
+    """Parse ``--raw -z`` output into ``(new mode, new blob, path)``."""
+    found = set()
+    tokens = iter(raw.split("\0"))
+    for token in tokens:
+        meta = token.lstrip("\n")
+        if meta.startswith(":"):
+            _, mode, _, blob, _ = meta.split(" ")
+            found.add((mode, blob, next(tokens)))
+    return found
+
+
+def _has_landed(repo: str, head: str, base_ref: str) -> bool:
+    """Return True if the base branch has held the exact final version of every changed file.
+
+    This recognizes squash merges by comparing blob ids. It needs no trial
+    merge, which would write objects.
+    """
+    res = run_git(repo, ["merge-base", head, base_ref], ok=(0, 1))
+    fork = res.stdout.strip()
+    if res.returncode or not fork:
         return False
-    cherry_lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
-    return bool(cherry_lines) and all(ln.startswith("-") for ln in cherry_lines)
+    raw = ["--raw", "--no-abbrev", "--no-renames"]
+    wanted = _changed_files(run_git(repo, ["diff-tree", "-r", "-z", *raw, fork, head]).stdout)
+    if not wanted:
+        return False
+    log = ["log", "-z", *raw, "--first-parent", "-m", "--format=", "--no-show-signature", "--no-color"]
+    return wanted <= _changed_files(run_git(repo, [*log, f"{fork}..{base_ref}", "--"]).stdout)
+
+
+def check_merged(ctx: Context, entry: Entry) -> CheckResult:
+    """Only a confirmed merge passes. Anything unknown is a reason to keep the entry."""
+    if not entry.head.strip("0"):
+        return [Blocker("not-merged", "it has no commits, so nothing can be confirmed as merged")]
+    found = []
+    if entry.branch is None:
+        args = ["for-each-ref", "--count=1", "--contains", entry.head, "refs/heads", "refs/tags", "refs/remotes"]
+        if not run_git(ctx.repo, args).stdout.strip():
+            found.append(
+                Blocker("unsaved-commit", f"commit {entry.head} is not on any branch, tag or remote branch")
+            )
+    if ctx.base_ref is None:
+        found.append(Blocker("not-merged", "no default branch on origin to compare with"))
+        return found
+    args = ["merge-base", "--is-ancestor", entry.head, ctx.base_ref]
+    if run_git(ctx.repo, args, ok=(0, 1)).returncode == 0:
+        entry.merged_as = "ancestor"
+    elif _has_landed(ctx.repo, entry.head, ctx.base_ref):
+        entry.merged_as = "landed"
+        if entry.kind == "branch":
+            found.append(
+                Blocker(
+                    "needs-force",
+                    f"its changes are on {ctx.base_label}, but its commits are not, so git branch -d would refuse",
+                )
+            )
+    else:
+        text = f"not confirmed as merged into {ctx.base_label}"
+        if entry.upstream_gone:
+            text += "; its remote branch is gone, which does not prove that it was merged"
+        found.append(Blocker("not-merged", text))
+    return found
+
+
+def check_in_use(ctx: Context, entry: Entry) -> CheckResult:
+    assert entry.path is not None
+    found = []
+    if entry.branch and entry.branch in {"main", "master", ctx.default_branch}:
+        found.append(Blocker("default-branch", "it has the default branch checked out"))
+    here, root = norm_path(os.path.realpath(os.getcwd())), norm_path(os.path.realpath(entry.path))
+    if here == root or here.startswith(root.rstrip(os.sep) + os.sep):
+        found.append(Blocker("in-use", "you are running this command from inside it"))
+    active = ctx.active_paths.get(norm_path(entry.path))
+    if active:
+        found.append(Blocker("in-use", f"open in Orca ({active})"))
+    if ctx.active_error:
+        found.append(Blocker("in-use", f"could not ask Orca which worktrees are open: {ctx.active_error}"))
+    return found
+
+
+def check_printable(ctx: Context, entry: Entry) -> CheckResult:
+    """A command with an unprintable name would not paste correctly."""
+    if all((text or "").isprintable() for text in (ctx.repo, entry.path, entry.branch)):
+        return []
+    return [Blocker("unprintable-name", "its name has characters that cannot be printed in a command")]
+
+
+Check = Callable[[Context, Entry], CheckResult]
+WORKTREE_CHECKS: tuple[Check, ...] = (
+    check_lock, check_files, check_nested, check_operation, check_stash, check_merged, check_in_use, check_printable,
+)  # fmt: skip
+BRANCH_CHECKS: tuple[Check, ...] = (check_operation, check_stash, check_merged, check_printable)
+
+
+# --- judging ----------------------------------------------------------------
+
+
+def _inspect_commands(ctx: Context, entry: Entry) -> list[str]:
+    """Commands that look at an entry or save its work. None of them removes anything."""
+    codes = {b.code for b in entry.blockers}
+    commands: list[str] = []
+    if "unprintable-name" in codes:
+        return commands
+    if "unsaved-commit" in codes:
+        commands.append(git_command(ctx.repo, ["branch", f"rescue-{entry.head[:12]}", entry.head]))
+    if entry.path and "moved-or-missing" in codes:
+        commands.append(git_command(ctx.repo, ["worktree", "list", "--verbose"]))
+    elif entry.path:
+        commands.append(git_command(entry.path, ["status", "--ignored"]))
+    if "stash" in codes:
+        commands.append(git_command(ctx.repo, ["stash", "list"]))
+    if codes & {"not-merged", "needs-force"} and ctx.base_ref and entry.head.strip("0"):
+        tip = f"refs/heads/{entry.branch}" if entry.branch else entry.head
+        commands.append(git_command(ctx.repo, ["log", "--oneline", f"{ctx.base_ref}..{tip}"]))
+    if not commands and entry.branch:
+        commands.append(git_command(ctx.repo, ["log", "--oneline", "-5", f"refs/heads/{entry.branch}"]))
+    return commands
+
+
+def _remove_commands(ctx: Context, entry: Entry) -> list[str]:
+    """The conservative commands, which Git itself refuses if it sees unsaved work."""
+    commands = []
+    if entry.path:
+        commands.append(git_command(ctx.repo, ["worktree", "remove", entry.path]))
+    if entry.branch and entry.merged_as == "ancestor":
+        commands.append(git_command(ctx.repo, ["branch", "-d", entry.branch]))
+    return commands
+
+
+def judge(ctx: Context, entry: Entry) -> Entry:
+    """Run every check. The entry is safe only if all of them ran and found nothing."""
+    checks = WORKTREE_CHECKS if entry.kind == "worktree" else BRANCH_CHECKS
+
+    def attempt(check: Check) -> None:
+        try:
+            entry.blockers += check(ctx, entry)
+        except Exception as exc:  # an unfinished check must never read as a pass
+            name = check.__name__.removeprefix("check_").replace("_", " ")
+            entry.blockers.append(Blocker("unknown", f"the {name} check could not finish: {exc}"))
+
+    if ctx.unsupported:
+        entry.blockers.append(Blocker("unknown", ctx.unsupported))
+    if entry.kind == "worktree":
+        attempt(check_location)
+        if entry.git_dir is None:
+            checks = (check_lock, check_stash, check_merged, check_printable)
+    for check in checks:
+        attempt(check)
+
+    entry.safe = not entry.blockers
+    if entry.safe:
+        how = "merged into" if entry.merged_as == "ancestor" else "squash-merged: every changed file is on"
+        entry.reason = f"{how} {ctx.base_label}"
+        if entry.kind == "worktree":
+            entry.reason += ", and nothing in the folder is unsaved"
+            if entry.branch and entry.merged_as == "landed":
+                entry.reason += " (the branch is kept, because git branch -d would refuse it)"
+        entry.commands = _remove_commands(ctx, entry)
+    else:
+        entry.reason = "; ".join(b.text for b in entry.blockers)
+        entry.commands = _inspect_commands(ctx, entry)
+    return entry
+
+
+def _unlisted_entries(ctx: Context, listed: list[dict[str, str]]) -> list[Entry]:
+    """Find Git's worktree entries that ``git worktree list`` skips because they are damaged."""
+    known = {norm_path(rec.get("worktree", "")) for rec in listed}
+    found = []
+    for git_dir in _private_git_dirs(ctx.common_dir)[1:]:
+        target = _read_text(git_dir / "gitdir")
+        if target and not os.path.isabs(target):
+            target = os.path.join(git_dir, target)
+        if not target or norm_path(os.path.dirname(target)) not in known:
+            text = f"Git's entry {git_dir.name} does not say where its folder is"
+            entry = Entry("worktree", str(git_dir), None, "", reason=text)
+            entry.blockers.append(Blocker("moved-or-missing", text))
+            entry.commands = [git_command(ctx.repo, ["worktree", "list", "--verbose"])]
+            found.append(entry)
+    return found
 
 
 def inspect_primary(
-    repo_path: str,
-    *,
-    default_branch: str | None,
-    base_ref: str | None,
-    stale_days: float = DEFAULT_STALE_DAYS,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
+    record: dict[str, str], default_branch: str | None, base_ref: str | None, stale_days: float
 ) -> PrimaryStatus:
-    br = run_git(
-        repo_path,
-        ["rev-parse", "--abbrev-ref", "HEAD"],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    branch = br.stdout.strip() if br.returncode == 0 and br.stdout.strip() else "UNKNOWN"
-    dirty_count = get_dirty_count(repo_path, git_exe=git_exe, env=env)
-    head_date = _get_commit_iso_date(repo_path, "HEAD", git_exe=git_exe, env=env)
-    base_date = _get_commit_iso_date(repo_path, base_ref, git_exe=git_exe, env=env) if base_ref else None
-
-    behind: int | None = None
-    ahead: int | None = None
-    if base_ref:
-        rl = run_git(
-            repo_path,
-            ["rev-list", "--left-right", "--count", f"{base_ref}...HEAD"],
-            git_exe=git_exe,
-            no_optional_locks=True,
-            read_only=True,
-            env=env,
-        )
-        if rl.returncode == 0:
-            parts = rl.stdout.strip().split()
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                behind = int(parts[0])
-                ahead = int(parts[1])
-
-    head_lag_days: float | None = None
-    head_dt = _parse_iso_datetime(head_date)
-    base_dt = _parse_iso_datetime(base_date)
-    if head_dt is not None and base_dt is not None:
-        lag = (base_dt - head_dt).total_seconds() / 86400.0
-        head_lag_days = round(max(0.0, lag), 1)
-
-    stale_reasons: list[str] = []
+    """Describe the main checkout. It is never offered for removal."""
+    path = record["worktree"]
+    branch = record.get("branch", "").removeprefix("refs/heads/") or ("(bare)" if "bare" in record else "(detached)")
+    status = PrimaryStatus(path=path, branch=branch)
+    if "bare" in record:
+        return status
+    args = ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=all"]
+    status.changed_files = run_git(path, args, config=filter_overrides(path)).stdout.count("\0")
     if default_branch and branch != default_branch:
-        stale_reasons.append(f"off-default ({branch}!={default_branch})")
-    if behind is not None and behind > 0:
-        stale_reasons.append(f"behind {base_ref} by {behind}")
-    if head_lag_days is not None and head_lag_days >= stale_days:
-        stale_reasons.append(f"head-lag {head_lag_days:.0f}d")
-
-    return PrimaryStatus(
-        path=repo_path,
-        branch=branch,
-        default_branch=default_branch,
-        base_ref=base_ref,
-        head_date=head_date,
-        base_date=base_date,
-        behind=behind,
-        ahead=ahead,
-        dirty_count=dirty_count,
-        head_lag_days=head_lag_days,
-        is_stale=bool(stale_reasons),
-        stale_reasons=stale_reasons,
-    )
-
-
-def classify_worktree(
-    wt: WorktreeEntry,
-    *,
-    repo_path: str,
-    default_branch: str | None,
-    base_ref: str | None,
-    active_paths: dict[str, str],
-    base_tree_oid: str | None = None,
-    all_worktree_paths: Iterable[str] = (),
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> WorktreeEntry:
-    """Classify a single worktree strictly read-only."""
-    wt.agent_hint = infer_agent_hint(wt.path, wt.branch)
-    protected_branches = {"main", "master"}
-    if default_branch:
-        protected_branches.add(default_branch)
-
-    key = norm_path(wt.path)
-    active_reason = active_paths.get(key)
-    if active_reason:
-        wt.agent_active = True
-
-    if wt.is_primary:
-        wt.category = "protected"
-        wt.reason = "primary"
-        return wt
-
-    if wt.locked:
-        wt.category = "protected"
-        wt.reason = f"locked ({wt.locked_reason})" if wt.locked_reason else "locked"
-        return wt
-
-    if wt.prunable or not os.path.isdir(wt.path):
-        wt.prunable = True
-        wt.category = "prunable"
-        wt.reason = wt.prunable_reason or "missing-dir"
-        return wt
-
-    if wt.bare:
-        wt.category = "protected"
-        wt.reason = "bare"
-        return wt
-
-    if is_parent_of_any(wt.path, all_worktree_paths):
-        wt.category = "protected"
-        wt.reason = "nested-child-worktrees"
-        return wt
-
-    if wt.branch and wt.branch in protected_branches:
-        wt.category = "protected"
-        wt.reason = f"protected-branch ({wt.branch})"
-        return wt
-
-    if active_reason:
-        wt.category = "protected"
-        wt.reason = active_reason
-        return wt
-
-    wt.dirty_count = get_dirty_count(wt.path, git_exe=git_exe, env=env)
-    if wt.dirty_count is None:
-        wt.category = "dirty"
-        wt.reason = "status-error"
-        return wt
-    if wt.dirty_count > 0:
-        wt.category = "dirty"
-        wt.reason = f"dirty ({wt.dirty_count})"
-        return wt
-
-    if wt.detached or not wt.branch:
-        if wt.detached and base_ref:
-            merged = _is_ancestor(wt.path, "HEAD", base_ref, git_exe=git_exe, env=env)
-            wt.merged_into_base = merged
-            if merged is True:
-                wt.category = "removable"
-                wt.removable = True
-                wt.merge_reason = "detached_ancestor"
-                wt.reason = f"detached-ancestor-of-{base_ref},clean"
-                return wt
-        wt.category = "detached"
-        wt.removable = False
-        wt.reason = (
-            f"detached-head (not-merged-into-{base_ref})"
-            if wt.merged_into_base is False and base_ref
-            else ("detached-head (no-base-ref)" if not base_ref else "detached-head")
-        )
-        return wt
-
-    if not base_ref:
-        wt.category = "unmerged"
-        wt.removable = False
-        wt.reason = "no-origin-base-ref"
-        return wt
-
-    merged = _is_ancestor(repo_path, wt.head, base_ref, git_exe=git_exe, env=env) if wt.head else None
-    wt.merged_into_base = merged
-    if merged is True:
-        wt.category = "removable"
-        wt.removable = True
-        wt.merge_reason = "ancestor"
-        wt.reason = f"ancestor-of-{base_ref},clean"
-        return wt
-
-    if wt.head and _is_squash_tree_noop(repo_path, base_ref, wt.head, base_tree_oid, git_exe=git_exe, env=env):
-        wt.merged_into_base = True
-        wt.category = "removable"
-        wt.removable = True
-        wt.merge_reason = "squash_tree_noop"
-        wt.reason = "squash-tree-noop(git-cherry),clean"
-        return wt
-
-    wt.category = "unmerged"
-    wt.reason = f"not-merged-into-{base_ref}" if merged is False else "merge-check-error"
-    return wt
+        status.stale_reasons.append(f"not on {default_branch}")
+    if base_ref and record.get("HEAD", "").strip("0"):
+        out = run_git(path, ["rev-list", "--left-right", "--count", f"{base_ref}...{record['HEAD']}"]).stdout.split()
+        status.behind, status.ahead = int(out[0]), int(out[1])
+        if status.behind:
+            status.stale_reasons.append(f"{status.behind} commit(s) behind {base_ref.split('/', 2)[2]}")
+        dates = [
+            datetime.fromisoformat(
+                run_git(path, ["log", "-1", "--format=%cI", "--no-show-signature", ref, "--"]).stdout.strip()
+            )
+            for ref in (base_ref, record["HEAD"])
+        ]
+        lag = (dates[0] - dates[1]).total_seconds() / 86400
+        if lag >= stale_days:
+            status.stale_reasons.append(f"{lag:.0f} days older")
+    return status
 
 
 def inspect_repo(
     repo_path: str | os.PathLike[str],
     *,
     active_paths: dict[str, str] | None = None,
+    active_error: str | None = None,
     stale_days: float = DEFAULT_STALE_DAYS,
     allow_local_base: bool = False,
     workers: int = DEFAULT_WORKERS,
-    active_check_unavailable: bool = False,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> RepoHygieneReport:
-    """Produce a complete, strictly read-only hygiene report for one repository."""
-    repo_str = os.path.abspath(os.fspath(repo_path))
-    active_map = active_paths or {}
-    name = os.path.basename(os.path.normpath(repo_str))
-    errors: list[str] = []
-
-    default_branch, base_ref = detect_default_ref(
-        repo_str,
-        allow_local_base=allow_local_base,
-        git_exe=git_exe,
-        env=env,
-    )
-    primary = inspect_primary(
-        repo_str,
-        default_branch=default_branch,
-        base_ref=base_ref,
-        stale_days=stale_days,
-        git_exe=git_exe,
-        env=env,
-    )
-    base_tree_oid = _get_tree_oid(repo_str, base_ref, git_exe=git_exe, env=env) if base_ref else None
-
-    wt_res = run_git(
-        repo_str,
-        ["worktree", "list", "--porcelain"],
-        git_exe=git_exe,
-        no_optional_locks=True,
-        read_only=True,
-        env=env,
-    )
-    if wt_res.returncode != 0:
-        errors.append(f"git worktree list failed: {wt_res.stderr.strip() or wt_res.returncode}")
-        entries: list[WorktreeEntry] = []
-    else:
-        entries = parse_worktree_porcelain(wt_res.stdout)
-
-    primary_key = norm_path(repo_str)
-    primary_marked = False
-    for idx, wt in enumerate(entries):
-        if norm_path(wt.path) == primary_key:
-            wt.is_primary = True
-            primary_marked = True
-        elif idx == 0 and not primary_marked:
-            wt.is_primary = True
-            primary_marked = True
-
-    all_wt_paths = [wt.path for wt in entries]
-
-    def _classify(entry: WorktreeEntry) -> WorktreeEntry:
-        classify_worktree(
-            entry,
-            repo_path=repo_str,
+) -> RepoReport:
+    """Report on every linked worktree and local branch of one repository."""
+    asked = os.path.abspath(os.fspath(repo_path))
+    report = RepoReport(path=asked)
+    try:
+        common_dir = resolve_git_common_dir(asked)
+        listed = list_worktrees(asked)
+        repo = report.path = os.path.normpath(listed[0]["worktree"])
+        default_branch, base_ref = detect_base_ref(asked, allow_local_base=allow_local_base)
+        storage = run_git(asked, ["config", "--null", "--get", "extensions.refStorage"], ok=(0, 1)).stdout.strip("\0")
+        ctx = Context(
+            repo=repo,
+            common_dir=common_dir,
             default_branch=default_branch,
             base_ref=base_ref,
-            active_paths=active_map,
-            base_tree_oid=base_tree_oid,
-            all_worktree_paths=all_wt_paths,
-            git_exe=git_exe,
-            env=env,
+            stashes=_list_stashes(asked),
+            active_paths=active_paths or {},
+            active_error=active_error,
+            busy_branches=_find_busy_branches(common_dir),
         )
-        if entry.category == "removable":
-            hazards = find_ignored_hazards(entry.path, git_exe=git_exe, env=env)
-            if hazards:
-                shown = ",".join(hazards[:3]) + (f",+{len(hazards) - 3}" if len(hazards) > 3 else "")
-                entry.category = "protected"
-                entry.removable = False
-                entry.reason = f"{shown} ({entry.reason})"
-        return entry
+        if storage not in ("", "files"):
+            ctx.unsupported = f"this repository stores refs as {storage}, which the checks cannot read fully"
+        report.compared_with = ctx.base_label or None
 
-    max_workers = max(1, min(workers, len(entries) or 1))
-    if max_workers > 1 and len(entries) > 2:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            list(pool.map(_classify, entries))
-    else:
-        for wt in entries:
-            _classify(wt)
+        entries = []
+        for rec in listed[1:]:
+            branch = rec.get("branch", "").removeprefix("refs/heads/") or None
+            entries.append(
+                Entry("worktree", rec["worktree"], branch, rec.get("HEAD", ""),
+                      infer_agent_hint(rec["worktree"], branch), rec.get("locked"))
+            )  # fmt: skip
+        checked_out = {rec.get("branch") for rec in listed}
+        by_branch = {e.branch: e for e in entries if e.branch}
+        fmt = "--format=%(refname)%00%(objectname)%00%(upstream:track)"
+        for line in run_git(asked, ["for-each-ref", fmt, "refs/heads"]).stdout.splitlines():
+            ref, head, track = line.split("\0")
+            branch = ref.removeprefix("refs/heads/")
+            if ref not in checked_out and branch not in {"main", "master", default_branch}:
+                by_branch[branch] = Entry("branch", None, branch, head, infer_agent_hint("", branch))
+                entries.append(by_branch[branch])
+            if branch in by_branch:
+                by_branch[branch].upstream_gone = track == "[gone]"
 
-    if active_check_unavailable:
-        for wt in entries:
-            if wt.category == "removable":
-                wt.category = "protected"
-                wt.removable = False
-                wt.reason = f"active-session-check-unavailable ({wt.reason})"
-
-    admin_entries = scan_admin_worktrees(repo_str, git_exe=git_exe, env=env)
-    linked = [wt for wt in entries if not wt.is_primary]
-    removable_count = sum(1 for wt in linked if wt.category == "removable")
-    removable_by_reason = {
-        reason: sum(1 for wt in linked if wt.category == "removable" and wt.merge_reason == reason)
-        for reason in MERGE_REASONS
-    }
-
-    return RepoHygieneReport(
-        name=name,
-        path=repo_str,
-        primary=primary,
-        total_worktrees=len(entries),
-        linked_worktrees=len(linked),
-        prunable=sum(1 for wt in linked if wt.category == "prunable"),
-        locked=sum(1 for wt in linked if wt.locked),
-        removable=removable_count,
-        protected=sum(1 for wt in linked if wt.category == "protected"),
-        dirty=sum(1 for wt in linked if wt.category == "dirty"),
-        detached=sum(1 for wt in linked if wt.category == "detached"),
-        unmerged=sum(1 for wt in linked if wt.category == "unmerged"),
-        agent_active=sum(1 for wt in linked if wt.agent_active),
-        orphan_admin_entries=sum(1 for a in admin_entries if a.orphan and not a.locked),
-        removable_by_reason=removable_by_reason,
-        worktrees=entries,
-        admin_entries=admin_entries,
-        errors=errors,
-    )
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            report.entries = list(pool.map(lambda e: judge(ctx, e), entries))
+        report.entries += _unlisted_entries(ctx, listed)
+        report.errors += [
+            f"{e.path or e.branch}: {b.text}" for e in report.entries for b in e.blockers if b.code == "unknown"
+        ]
+        report.primary = inspect_primary(listed[0], default_branch, base_ref, stale_days)
+    except (GitError, OSError, ValueError, KeyError, IndexError) as exc:
+        report.errors.append(str(exc))
+    return report
 
 
-def prune_orphans(
-    repo_path: str | os.PathLike[str],
-    *,
-    apply: bool = False,
-    remove_merged: bool = False,
-    allow_local_base: bool = False,
-    active_paths: dict[str, str] | None = None,
-    active_check_unavailable: bool = False,
-    git_exe: str | None = None,
-    env: dict[str, str] | None = None,
-) -> RepoPruneReport:
-    """Safely plan or execute worktree orphan pruning (dry-run by default).
-
-    - Never touches locked worktrees, active branches, dirty trees, or unmerged worktrees.
-    - When ``apply=False`` (default), performs zero mutations.
-    - When ``apply=True``, runs ``git worktree prune`` for missing/prunable entries.
-    - Only when both ``apply=True`` and ``remove_merged=True`` are set does it
-      remove verified clean merged worktrees via ``git worktree remove`` (never ``--force``).
-    """
-    dry_run = not apply
-    report = inspect_repo(
-        repo_path,
-        active_paths=active_paths,
-        allow_local_base=allow_local_base,
-        active_check_unavailable=active_check_unavailable,
-        git_exe=git_exe,
-        env=env,
-    )
-
-    actions: list[PruneAction] = []
-    protected_locked: list[str] = []
-    skipped_active_or_dirty: list[str] = []
-    errors = list(report.errors)
-
-    for wt in report.worktrees:
-        if wt.is_primary:
-            continue
-        if wt.locked:
-            protected_locked.append(wt.path)
-        elif wt.category in ("dirty", "unmerged", "detached", "protected"):
-            skipped_active_or_dirty.append(f"{wt.path} ({wt.category}: {wt.reason})")
-
-    has_prunable = report.prunable > 0 or report.orphan_admin_entries > 0
-    if has_prunable:
-        prunable_targets: list[str] = []
-        seen_targets: set[str] = set()
-        for wt in report.worktrees:
-            if wt.category == "prunable":
-                key = norm_path(wt.path)
-                if key not in seen_targets:
-                    seen_targets.add(key)
-                    prunable_targets.append(wt.path)
-        for adm in report.admin_entries:
-            if adm.orphan and not adm.locked:
-                candidate = str(Path(adm.gitdir_target).parent) if adm.gitdir_target else adm.admin_path
-                key = norm_path(candidate)
-                if key not in seen_targets:
-                    seen_targets.add(key)
-                    prunable_targets.append(candidate)
-        target_summary = ", ".join(prunable_targets) if prunable_targets else ".git/worktrees"
-        action = PruneAction(
-            kind="prune_metadata",
-            target=target_summary,
-            reason=f"{report.prunable} prunable worktree(s), {report.orphan_admin_entries} orphan admin dir(s)",
-        )
-        if not dry_run:
-            res = run_git(report.path, ["worktree", "prune"], git_exe=git_exe, env=env)
-            action.executed = True
-            if res.returncode == 0:
-                action.status = "done"
-            else:
-                action.status = "error"
-                action.detail = res.stderr.strip() or f"exit {res.returncode}"
-                errors.append(f"worktree prune failed: {action.detail}")
-        actions.append(action)
-
-    if remove_merged:
-        for wt in report.worktrees:
-            if wt.is_primary or wt.category != "removable" or wt.locked:
-                continue
-            action = PruneAction(
-                kind="remove_worktree",
-                target=wt.path,
-                reason=wt.reason,
-            )
-            if not dry_run:
-                # Re-verify cleanliness right before non-forced removal.
-                dirty_now = get_dirty_count(wt.path, git_exe=git_exe, env=env)
-                if dirty_now != 0:
-                    action.status = "skipped"
-                    action.detail = "worktree became dirty or unreadable before removal"
-                    skipped_active_or_dirty.append(f"{wt.path} (recheck-dirty)")
-                else:
-                    res = run_git(report.path, ["worktree", "remove", wt.path], git_exe=git_exe, env=env)
-                    action.executed = True
-                    if res.returncode == 0:
-                        action.status = "done"
-                    else:
-                        action.status = "error"
-                        action.detail = res.stderr.strip() or f"exit {res.returncode}"
-                        errors.append(f"worktree remove failed for {wt.path}: {action.detail}")
-            actions.append(action)
-
-    return RepoPruneReport(
-        repo=report.path,
-        dry_run=dry_run,
-        remove_merged=remove_merged,
-        actions=actions,
-        protected_locked=protected_locked,
-        skipped_active_or_dirty=skipped_active_or_dirty,
-        errors=errors,
-    )
+# --- printing ---------------------------------------------------------------
 
 
-def format_doctor_text(reports: Sequence[RepoHygieneReport], *, verbose: bool = False) -> str:
-    lines: list[str] = [
-        "Git Worktree Doctor (read-only)",
-        "",
-    ]
-    for r in reports:
-        primary_state = "STALE: " + "; ".join(r.primary.stale_reasons) if r.primary.is_stale else "fresh"
-        pdirty = "?" if r.primary.dirty_count is None else str(r.primary.dirty_count)
-        lines.append(f"Repository: {r.name} ({r.path})")
-        lines.append(
-            f"  Primary: branch={r.primary.branch} status={primary_state} dirty={pdirty}"
-        )
-        lines.append(
-            f"  Worktrees: total={r.total_worktrees} linked={r.linked_worktrees} "
-            f"prunable={r.prunable} locked={r.locked} removable={r.removable} "
-            f"dirty={r.dirty} unmerged={r.unmerged} detached={r.detached} protected={r.protected}"
-        )
-        if r.orphan_admin_entries:
-            lines.append(f"  Orphan .git/worktrees entries: {r.orphan_admin_entries}")
-        if verbose or r.linked_worktrees > 0:
-            for wt in r.worktrees:
-                if wt.is_primary and not verbose:
-                    continue
-                br = wt.branch or "(detached)"
-                lines.append(
-                    f"    [{wt.category:<9}] ({wt.agent_hint}) {wt.path} | branch={br} | {wt.reason}"
-                )
-        for err in r.errors:
-            lines.append(f"  Error: {err}")
-        lines.append("")
-    return "\n".join(lines).rstrip()
+def display(text: str) -> str:
+    """Escape control characters so a file name cannot change the report's layout."""
+    return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in text)
 
 
-def format_prune_text(reports: Sequence[RepoPruneReport]) -> str:
-    lines: list[str] = []
+def format_report_text(reports: Sequence[RepoReport], *, verbose: bool = False, encoding: str = "utf-8") -> str:
+    """Format the report. ``encoding`` is the console's, so no command is printed garbled."""
+
+    def can_print(text: str) -> bool:
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    lines = ["Git worktree report (nothing was changed; this tool never runs the commands it prints)"]
     for rep in reports:
-        mode = "DRY-RUN (no changes made; pass --apply to execute)" if rep.dry_run else "APPLIED"
-        lines.append(f"Repository: {rep.repo} [{mode}]")
-        if not rep.actions:
-            lines.append("  No orphan metadata or eligible worktrees to prune.")
-        else:
-            for act in rep.actions:
-                detail = f" ({act.detail})" if act.detail else ""
-                lines.append(f"  [{act.status}] {act.kind}: {act.target} -- {act.reason}{detail}")
-        if rep.protected_locked:
-            lines.append(f"  Locked (untouched): {len(rep.protected_locked)}")
-        if rep.skipped_active_or_dirty:
-            lines.append(f"  Active/dirty/unmerged (untouched): {len(rep.skipped_active_or_dirty)}")
-        for err in rep.errors:
-            lines.append(f"  Error: {err}")
+        lines += ["", f"Repository: {display(rep.path)}"]
+        if rep.primary:
+            state = "; ".join(rep.primary.stale_reasons) or "up to date"
+            changed = rep.primary.changed_files
+            extra = "" if changed is None else f", {changed} changed file(s)"
+            lines.append(f"  Main checkout: {display(rep.primary.branch)}, {state}{extra}")
+        if rep.compared_with:
+            lines.append(f"  Compared with: {display(rep.compared_with)}, as of the last fetch")
+        if rep.entries:
+            safe = sum(e.safe for e in rep.entries)
+            lines.append(f"  Safe to remove: {safe} of {len(rep.entries)}")
+        elif not rep.errors:
+            lines.append("  No linked worktrees or extra branches.")
+        for entry in sorted(rep.entries, key=lambda e: (not e.safe, e.kind != "worktree")):
+            lines.append("")
+            hint = f" ({entry.agent_hint})" if entry.agent_hint not in ("", "git-worktree") else ""
+            lines.append(f"  {'SAFE' if entry.safe else 'KEEP'} {entry.kind} {display(entry.path or entry.branch or '')}{hint}")
+            if entry.path and entry.branch:
+                lines.append(f"    branch: {display(entry.branch)}")
+            if verbose and entry.head:
+                lines.append(f"    commit: {entry.head}")
+            if entry.safe:
+                lines.append(f"    why: {entry.reason}")
+            for blocker in entry.blockers:
+                lines.append(f"    why: {display(blocker.text)}")
+                lines += [f"      {display(path)}" for path in blocker.paths[:PATHS_SHOWN]]
+                if len(blocker.paths) > PATHS_SHOWN:
+                    lines.append(f"      ... and {len(blocker.paths) - PATHS_SHOWN} more")
+            if entry.commands:
+                lines.append("    to remove it:" if entry.safe else "    to look closer or save work:")
+            for command in entry.commands:
+                if can_print(command):
+                    lines.append(f"      {command}")
+                else:
+                    lines.append("      (this output cannot show the command; run it in a console window, or use --json)")
+        lines += [f"  Error: {display(err)}" for err in rep.errors]
     return "\n".join(lines)

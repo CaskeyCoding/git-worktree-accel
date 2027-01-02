@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "git-worktree-accel"
-version = "0.1.0"
-description = "Zero-dependency Windows NTFS Git worktree accelerator, parallel-agent hygiene doctor, and benchmark harness."
+version = "0.2.0"
+description = "Report which Git worktrees left behind by parallel coding agents are safe to remove, and print the commands. Never deletes."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -13,11 +13,14 @@ authors = [{ name = "Eric Caskey" }]
 keywords = [
     "git",
     "worktree",
+    "git-worktree",
+    "cleanup",
     "windows",
-    "ntfs",
-    "performance",
-    "benchmark",
+    "report",
     "coding-agents",
+    "claude-code",
+    "codex",
+    "cli",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -44,6 +47,7 @@ git-worktree-accel = "git_worktree_accel.cli:main"
 Homepage = "https://github.com/CaskeyCoding/git-worktree-accel"
 Repository = "https://github.com/CaskeyCoding/git-worktree-accel"
 Issues = "https://github.com/CaskeyCoding/git-worktree-accel/issues"
+Changelog = "https://github.com/CaskeyCoding/git-worktree-accel/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

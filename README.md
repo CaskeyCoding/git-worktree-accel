@@ -99,7 +99,7 @@ Each rule has a test. If a check fails or times out, the entry is kept.
 - **Files:** changed, staged, untracked or gitignored files, or a file on disk marked skip-worktree or assume-unchanged, because Git hides edits to those.
 - **Repositories inside it:** a nested repository, worktree or submodule at any depth, including under `node_modules`.
 - **Linked folders:** a Windows junction at any depth.
-- **Stashes:** any stash in the repository keeps every entry, because Git does not record which worktree made it. So does an autostash in that worktree.
+- **Stashes:** any stash in the repository keeps every entry, because Git does not record which worktree made it. An autostash keeps the worktree it is in.
 - **Unfinished operations:** a rebase, merge, cherry-pick, revert, bisect or notes merge, including one that will return to the branch or move it.
 - **Commits that would lose their last reference:** a detached commit, or an earlier commit in the worktree's or branch's log, that is on no local branch or confirmed remote branch. Amending, resetting, rebasing, or committing on a detached HEAD and switching away all leave such commits. A tag does not count. Refs that exist only in that worktree also keep it.
 - **Merges that are not confirmed:** the branch is not on the remote's default branch, or `origin` could not confirm it. The tool asks `origin` each time. If it is offline, not configured, slow to answer, or has moved on since your last fetch, nothing is called safe. A branch that was deleted on the remote does not count as merged.
